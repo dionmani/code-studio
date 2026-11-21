@@ -136,6 +136,9 @@ function Set-CodeStudioEnv([string]$Root, $Config) {
     $env:CODE_STUDIO_DATA_DIR = Join-Path $Root 'data'
     $env:CODE_STUDIO_DEBUG = '0'
     $env:CODE_STUDIO_SECURE_COOKIES = '0'     # plain http://127.0.0.1
+    # cookies are shared across ports on 127.0.0.1: keep this copy's login apart from a dev server's
+    $env:CODE_STUDIO_SESSION_COOKIE = 'codestudio_local_sessionid'
+    $env:CODE_STUDIO_CSRF_COOKIE = 'codestudio_local_csrftoken'
     $env:CODE_STUDIO_LOCAL_INSTALL = '1'
     $env:CODE_STUDIO_OFFER_LOCAL_INSTALL = '0'
     $env:CODE_STUDIO_ALLOWED_HOSTS = '127.0.0.1,localhost'

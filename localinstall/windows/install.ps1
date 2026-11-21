@@ -191,8 +191,8 @@ try {
     if ($NoShortcuts) { $cfg.shortcuts = $false }   # an update keeps the original choice
     if ($info.server) { $cfg.server = $info.server }
     if ($info.token) { $cfg.token = $info.token }
-    if ([int]$cfg.port -le 0) { $cfg.port = Find-FreePort 8000 }
-    if ([int]$cfg.engine_port -le 0) { $cfg.engine_port = Find-FreePort 8765 }
+    if ([int]$cfg.port -le 0) { $cfg.port = Find-FreePort 8888 }
+    if ([int]$cfg.engine_port -le 0) { $cfg.engine_port = Find-FreePort 8889 }
 
     if (Test-LocalCopyRunning ([int]$cfg.port)) {
         throw "Code Studio is running (http://127.0.0.1:$($cfg.port)). Close its window, then run this again."

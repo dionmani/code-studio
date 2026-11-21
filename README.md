@@ -56,10 +56,10 @@ cd C:\Users\Dion\Documents\cursorprojects\code-studio
 .\scripts\run_engine.ps1            # = .venv\Scripts\python -m agent_engine --port 8765
 #   Antigravity: log in once with 'agy', then "Turn on" in Settings > Agent team (no restart)
 # terminal 2 — IDE
-.\scripts\run_ide.ps1               # = .venv\Scripts\python manage.py runserver 127.0.0.1:8888
+.\scripts\run_ide.ps1               # = .venv\Scripts\python manage.py runserver 127.0.0.1:8000
 ```
 
-Then open http://127.0.0.1:8888, sign in, and register a folder from
+Then open http://127.0.0.1:8000, sign in, and register a folder from
 **Projects**. Folders with a `.git` directory get Git features. Other folders
 stay unmanaged; Code Studio never initialises Git.
 
