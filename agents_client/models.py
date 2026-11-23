@@ -158,3 +158,44 @@ class DefaultTeam(models.Model):
 
     def __str__(self):
         return f"default team of {self.user}"
+
+
+class ConfigLock(models.Model):
+    """Singleton row updated at the start of every settings transfer.
+
+    The write takes the database write lock (SQLite) or the row lock (others), so two
+    transfers cannot both pass their staleness check against the same state.
+    """
+
+    counter = models.PositiveBigIntegerField(default=0)
+
+
+class SettingsSyncToken(models.Model):
+    """Credential a local copy uses to read (and optionally write) this server's agent settings.
+
+    Only a SHA-256 digest is stored; the raw token is shown once. It is separate from the
+    package download token and the engine token, and grants nothing else.
+    """
+
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="sync_tokens")
+    label = models.CharField(max_length=64, blank=True)
+    digest = models.CharField(max_length=64, unique=True)
+    hint = models.CharField(max_length=16, blank=True)
+    can_write = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class SettingsSyncConnection(models.Model):
+    """On a local copy: the sealed sync token for the configured server, per user."""
+
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="sync_connection")
+    server_url = models.CharField(max_length=512)
+    sealed_token = models.TextField()
+    token_hint = models.CharField(max_length=16, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)

@@ -310,6 +310,8 @@
                   id="settings-tab-lineup" aria-controls="settings-lineup" aria-selected="false">Default lineup</button>
           <button class="nav-link" data-bs-toggle="pill" data-bs-target="#settings-checks" type="button" role="tab"
                   id="settings-tab-checks" aria-controls="settings-checks" aria-selected="false">Project checks</button>
+          <button class="nav-link staff-only d-none" data-bs-toggle="pill" data-bs-target="#settings-sync" type="button" role="tab"
+                  id="settings-tab-sync" aria-controls="settings-sync" aria-selected="false">Server sync</button>
         </nav>
         <div class="tab-content settings-content">
 
@@ -430,6 +432,40 @@
             <div class="settings-footer d-flex gap-1">
               <button type="button" class="btn btn-sm btn-outline-secondary" id="lineup-clear">Clear</button>
               <button type="button" class="btn btn-sm btn-primary ms-auto" id="lineup-save">Save default lineup</button>
+            </div>
+          </section>
+
+          <!-- server sync: copy profiles + default lineup between a server and a local copy -->
+          <section class="tab-pane fade" id="settings-sync" role="tabpanel" aria-labelledby="settings-tab-sync">
+            <h6>Server sync</h6>
+            <p class="text-body-secondary mb-2">Copy agent <strong>profiles</strong> and your <strong>default lineup</strong>
+              between this installation and its server. Nothing is installed, no agent is signed in, and nothing changes
+              until you review the preview and approve it.</p>
+            <div id="sync-server" class="d-none">
+              <p class="mb-2">To connect a local copy, create a token here and paste it into that copy
+                (Settings &gt; Server sync). The token only reads (or, if you allow it, writes) agent settings.</p>
+              <div class="d-flex gap-2 align-items-center mb-2">
+                <input class="form-control form-control-sm w-auto" id="sync-token-label" placeholder="Label (e.g. laptop)" maxlength="64">
+                <div class="form-check mb-0"><input class="form-check-input" type="checkbox" id="sync-token-write">
+                  <label class="form-check-label" for="sync-token-write">Allow push</label></div>
+                <button class="btn btn-sm btn-primary" id="sync-token-create" type="button">Create token</button>
+              </div>
+              <div id="sync-token-new" class="alert alert-warning py-1 d-none"></div>
+              <div id="sync-token-list" class="list"></div>
+            </div>
+            <div id="sync-local" class="d-none">
+              <div id="sync-conn" class="mb-2"></div>
+              <form id="sync-connect" class="d-flex gap-2 align-items-center mb-2" autocomplete="off">
+                <input class="form-control form-control-sm" id="sync-token" type="password" placeholder="Paste sync token (cssync_…)" autocomplete="off">
+                <div class="form-check mb-0 text-nowrap d-none" id="sync-http-wrap"><input class="form-check-input" type="checkbox" id="sync-http">
+                  <label class="form-check-label" for="sync-http">Server uses plain HTTP; I trust this network</label></div>
+                <button class="btn btn-sm btn-primary" type="submit">Connect</button>
+              </form>
+              <div class="d-flex gap-2 mb-2">
+                <button class="btn btn-sm btn-outline-primary" id="sync-pull" type="button">Copy from server…</button>
+                <button class="btn btn-sm btn-outline-secondary" id="sync-push" type="button">Push to server…</button>
+              </div>
+              <div id="sync-preview"></div>
             </div>
           </section>
 

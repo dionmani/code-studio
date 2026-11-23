@@ -2245,8 +2245,151 @@
     } catch (e) { /* offline or server unreachable: stay quiet */ }
   }
 
+  // ---------- settings sync (profiles + default lineup between a server and a local copy) ----------
+  const settingsSync = (() => {
+    const IS_LOCAL = document.body.dataset.localInstall === '1';
+    let pending = null;  // {direction, snapshot, choices, preview, at}: the frozen, previewed transfer
+    let busy = false;
+    const PREVIEW_MS = 10 * 60 * 1000;
+    const fmt = (v) => (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v);
+
+    async function loadTokens() {
+      const data = await api('GET', '/api/settings-sync/tokens');
+      const list = clear($('#sync-token-list'));
+      if (!data.tokens.length) list.append(el('div', { class: 'empty', text: 'No sync tokens.' }));
+      for (const t of data.tokens) {
+        const state = t.revoked ? 'revoked' : t.expired ? 'expired' : (t.can_write ? 'read + write' : 'read only');
+        list.append(el('div', { class: 'item' },
+          el('span', { class: 'grow', text: `${t.label || 'token'} …${t.hint}` }),
+          el('span', { class: 'meta', text: `${state}; expires ${t.expires_at.slice(0, 10)}` }),
+          t.revoked ? null : el('button', { class: 'btn btn-xs', text: 'Revoke', onclick: async () => {
+            try { await api('DELETE', `/api/settings-sync/tokens/${t.id}`); loadTokens(); } catch (e) { fail(e); }
+          } })));
+      }
+    }
+
+    async function loadConnection() {
+      const c = await api('GET', '/api/local/settings-sync/connection');
+      const text = c.connected ? `Connected to ${c.server_url} (token …${c.token_hint}).`
+        : c.needs_reconnect ? `The server address changed to ${c.server_url}; connect again.`
+          : `Not connected to ${c.server_url}.`;
+      const box = clear($('#sync-conn'));
+      box.append(el('span', { text }), c.connected ? el('button', { class: 'btn btn-xs ms-2', text: 'Disconnect', onclick: async () => {
+        try { await api('DELETE', '/api/local/settings-sync/connection'); pending = null; renderPreview(); loadConnection(); } catch (e) { fail(e); }
+      } }) : null);
+      $('#sync-http-wrap').classList.toggle('d-none', !c.server_url.startsWith('http://'));
+      $('#sync-pull').disabled = $('#sync-push').disabled = !c.connected;
+    }
+
+    function renderPreview() {
+      const box = clear($('#sync-preview'));
+      if (!pending) return;
+      const { preview: p, direction } = pending;
+      const where = direction === 'pull' ? 'this local copy' : 'the server';
+      box.append(el('h6', { text: direction === 'pull' ? 'Copy from server to this local copy' : 'Push from this local copy to the server' }),
+        el('div', { class: 'text-body-secondary mb-2', text: `Changes are applied to ${where}. Profiles only here are kept.` }));
+      const opts = el('div', { class: 'mb-2' });
+      for (const [key, label] of [['copy_profiles', 'Copy profiles'], ['copy_lineup', 'Copy default lineup']]) {
+        const id = `sync-opt-${key}`;
+        opts.append(el('div', { class: 'form-check form-check-inline' },
+          el('input', { class: 'form-check-input', type: 'checkbox', id, checked: p.choices[key] ? true : null, onchange: (e) => { pending.choices[key] = e.target.checked; refresh(); } }),
+          el('label', { class: 'form-check-label', for: id, text: label })));
+      }
+      box.append(opts);
+      for (const e of p.profiles) {
+        const row = el('div', { class: 'item flex-wrap' },
+          el('span', { class: `badge ${e.status === 'create' ? 'text-bg-success' : e.status === 'conflict' ? 'text-bg-warning' : 'text-bg-secondary'}`, text: e.status }),
+          el('span', { class: 'grow', text: e.name }));
+        if (e.status === 'conflict') {
+          const sel = el('select', { class: 'form-select form-select-sm w-auto', 'aria-label': `Choice for ${e.name}`, onchange: (ev) => { pending.choices.profiles[e.key] = ev.target.value; refresh(); } },
+            el('option', { value: 'keep', text: `Keep ${where === 'the server' ? 'server' : 'local'} settings`, selected: e.choice === 'keep' ? true : null }),
+            el('option', { value: 'replace', text: 'Replace with incoming', selected: e.choice === 'replace' ? true : null }));
+          row.append(sel);
+          for (const c of e.changes) row.append(el('div', { class: 'w-100 meta', text: `${c.field}: ${fmt(c.from)} → ${fmt(c.to)}` }));
+        }
+        box.append(row);
+      }
+      if (p.destination_only.length) box.append(el('div', { class: 'meta', text: `Kept (only on ${where}): ${p.destination_only.join(', ')}` }));
+      if (p.lineup.enabled) {
+        const line = (steps) => steps.length ? steps.map((s) => `${s.name} (${s.role})`).join(' → ') : '(empty)';
+        box.append(el('div', { class: 'mt-2', text: p.lineup.changed ? 'Default lineup will change:' : 'Default lineup is already the same.' }));
+        if (p.lineup.changed) box.append(el('div', { class: 'meta', text: `now: ${line(p.lineup.current)}` }), el('div', { class: 'meta', text: `after: ${line(p.lineup.proposed)}` }));
+      }
+      for (const w of p.warnings) box.append(el('div', { class: 'text-warning', text: w }));
+      for (const b of p.blocked) box.append(el('div', { class: 'text-danger', text: b }));
+      box.append(el('div', { class: 'mt-2 d-flex gap-2' },
+        el('button', { class: 'btn btn-sm btn-primary', id: 'sync-apply', type: 'button', disabled: (p.blocked.length || busy) ? true : null,
+          text: direction === 'pull' ? 'Copy to this local copy' : 'Push to server', onclick: apply }),
+        el('button', { class: 'btn btn-sm btn-outline-secondary', type: 'button', text: 'Cancel', onclick: () => { pending = null; renderPreview(); } })));
+    }
+
+    async function start(direction, choices) {
+      if (busy) return;
+      if (state.draftDirty) { toast('Save or discard your unsaved default lineup first.', 'warn'); return; }
+      busy = true;
+      try {
+        const r = await api('POST', '/api/local/settings-sync/preview', { direction, choices });
+        pending = { direction, snapshot: r.snapshot, choices: r.preview.choices, preview: r.preview, at: Date.now() };
+        renderPreview();
+      } catch (e) { fail(e); } finally { busy = false; }
+    }
+    const refresh = () => start(pending.direction, pending.choices);  // a new preview, a new ticket
+
+    async function apply() {
+      if (busy || !pending) return;
+      if (Date.now() - pending.at > PREVIEW_MS) { toast('The preview expired; reviewing again.', 'warn'); return refresh(); }
+      busy = true; renderPreview();
+      const p = pending;
+      try {
+        const r = await api('POST', '/api/local/settings-sync/apply',
+          { direction: p.direction, snapshot: p.snapshot, choices: p.choices, ticket: p.preview.ticket });
+        pending = null;
+        toast(`Done: ${r.result.created} profile(s) added, ${r.result.updated} updated${r.result.lineup_changed ? ', lineup changed' : ''}.`, 'ok');
+        await loadAgents();
+      } catch (e) {
+        if (e.status === 409 || (e.data && e.data.uncertain)) {
+          toast(`${e.message} Review the new preview before applying.`, 'warn');
+          busy = false; return refresh();
+        }
+        fail(e);
+      } finally { busy = false; renderPreview(); }
+    }
+
+    async function init() {
+      if (!IS_STAFF) return;
+      $('#sync-server').classList.toggle('d-none', IS_LOCAL);
+      $('#sync-local').classList.toggle('d-none', !IS_LOCAL);
+      if (!IS_LOCAL) {
+        $('#sync-token-create').addEventListener('click', async () => {
+          try {
+            const t = await api('POST', '/api/settings-sync/tokens', { label: $('#sync-token-label').value, can_write: $('#sync-token-write').checked });
+            const box = clear($('#sync-token-new'));
+            box.classList.remove('d-none');
+            box.append(el('div', { text: 'Copy this token now; it is not shown again:' }), el('code', { class: 'user-select-all', text: t.token }));
+            loadTokens();
+          } catch (e) { fail(e); }
+        });
+        loadTokens().catch(() => {});
+      } else {
+        $('#sync-connect').addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          try {
+            await api('PUT', '/api/local/settings-sync/connection', { token: $('#sync-token').value.trim(), acknowledge_http: $('#sync-http').checked });
+            $('#sync-token').value = '';
+            toast('Connected.', 'ok'); loadConnection();
+          } catch (e) { fail(e); }
+        });
+        $('#sync-pull').addEventListener('click', () => start('pull'));
+        $('#sync-push').addEventListener('click', () => start('push'));
+        loadConnection().catch(() => {});
+      }
+    }
+    return { init };
+  })();
+
   // ---------- boot ----------
   async function boot() {
+    settingsSync.init();
     pollEngine(); setInterval(pollEngine, 10000);
     checkForUpdate(); setInterval(checkForUpdate, 30 * 60 * 1000);
     try { await initMonaco(); } catch (e) { toast('Failed to load the editor', 'err'); }

@@ -2,6 +2,7 @@ from django.contrib import admin
 from django.contrib.auth import views as auth_views
 from django.urls import path
 
+from agents_client import sync_views as sync
 from agents_client import views as agents
 from core import views as core
 from files import views as files
@@ -70,4 +71,13 @@ urlpatterns = [
     path("api/tasks/<uuid:task_id>/approve", agents.task_approve),
     path("api/tasks/<uuid:task_id>/reject", agents.task_reject),
     path("api/audit", agents.audit_list),
+    # settings sync (server: tokens + bearer API; local copy: connection + transfer)
+    path("api/settings-sync/tokens", sync.tokens),
+    path("api/settings-sync/tokens/<int:token_id>", sync.token_detail),
+    path("api/settings-sync/snapshot", sync.remote_snapshot),
+    path("api/settings-sync/preview", sync.remote_preview),
+    path("api/settings-sync/apply", sync.remote_apply),
+    path("api/local/settings-sync/connection", sync.connection),
+    path("api/local/settings-sync/preview", sync.local_preview),
+    path("api/local/settings-sync/apply", sync.local_apply),
 ]
