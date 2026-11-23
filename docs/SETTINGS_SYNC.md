@@ -39,6 +39,10 @@ This token is separate from the package **download token** (updates only) and th
 * **Preview → ticket**: preview returns a signed ticket (10 minutes) binding the destination state, the exact
   snapshot, the choices and the user. Apply re-checks inside one transaction after taking a write lock;
   if anything changed it answers `409` and you must preview again. All-or-nothing in Django.
+* **UI sequence**: *Preview copy from server…* / *Preview push to server…* → review choices (changing a choice
+  fetches a fresh preview and disables Apply until it arrives) → **Apply to this local copy** / **Apply to server**
+  (nothing is saved before this click) → an inline "Saved to …" message with counts. On `409`, an uncertain push or an
+  expired preview the old preview is dropped and a fresh one is requested; Apply is never retried automatically.
 * **Pull** applies the snapshot you previewed (frozen), not whatever the server holds later.
 * **Push** needs a write token. A timeout is reported as *uncertain*; preview again before retrying. Repeating a
   completed transfer yields no changes.

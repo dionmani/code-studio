@@ -1766,29 +1766,33 @@
     return out;
   }
 
-  function renderMarkdown(src) {
-    const root = el('div', { class: 'md' });
-    const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
-    let para = [], list = null;
+  const MD_LI = /^(\s*)([-*+]|\d{1,9}[.)])(\s+)(.*)$/;
+  const mdIndent = (l) => l.replace(/\t/g, '    ').match(/^ */)[0].length;
+  const mdDedent = (l, n) => { const t = l.replace(/\t/g, '    '); return t.slice(Math.min(n, mdIndent(t))); };
+
+  // Block parser: nested lists, quotes and fences are rendered by recursing on their (dedented) lines.
+  function mdBlocks(lines, root) {
+    let para = [];
     const flushPara = () => { if (para.length) { root.append(el('p', {}, mdInline(para.join(' ')))); para = []; } };
-    const flushList = () => { list = null; };
     const cells = (row) => row.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      const fence = line.match(/^\s*(```|~~~)/);
+      const fence = line.match(/^(\s*)(`{3,}|~{3,})/);
       if (fence) {
-        flushPara(); flushList();
+        flushPara();
+        const ch = fence[2][0], len = fence[2].length, ind = fence[1].length;
+        const closer = new RegExp(`^\\s*\\${ch}{${len},}\\s*$`);
         const body = [];
-        while (++i < lines.length && !lines[i].trim().startsWith(fence[1])) body.push(lines[i]);
+        while (++i < lines.length && !closer.test(lines[i])) body.push(mdDedent(lines[i], ind));
         root.append(el('pre', { class: 'md-code' }, el('code', { text: body.join('\n') })));
         continue;
       }
-      if (!line.trim()) { flushPara(); flushList(); continue; }
+      if (!line.trim()) { flushPara(); continue; }
       const h = line.match(/^\s*(#{1,6})\s+(.*?)\s*#*\s*$/);
-      if (h) { flushPara(); flushList(); root.append(el(`h${Math.min(6, h[1].length + 2)}`, { class: 'md-h' }, mdInline(h[2]))); continue; }
-      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); flushList(); root.append(el('hr')); continue; }
+      if (h) { flushPara(); root.append(el(`h${h[1].length}`, { class: 'md-h' }, mdInline(h[2]))); continue; }
+      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); root.append(el('hr')); continue; }
       if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
-        flushPara(); flushList();
+        flushPara();
         const table = el('table', { class: 'table table-sm table-bordered md-table' });
         table.append(el('thead', {}, el('tr', {}, cells(line).map((c) => el('th', {}, mdInline(c))))));
         const tb = el('tbody'); table.append(tb);
@@ -1797,25 +1801,63 @@
         root.append(el('div', { class: 'table-responsive' }, table));
         continue;
       }
-      const q = line.match(/^\s*>\s?(.*)$/);
-      if (q) { flushPara(); flushList(); root.append(el('blockquote', { class: 'md-quote' }, mdInline(q[1]))); continue; }
-      const li = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+      if (/^\s*>/.test(line)) {
+        flushPara();
+        const q = [];
+        while (i < lines.length && /^\s*>/.test(lines[i])) q.push(lines[i++].replace(/^\s*>\s?/, ''));
+        i--;
+        const bq = el('blockquote', { class: 'md-quote' });
+        mdBlocks(q, bq);
+        root.append(bq);
+        continue;
+      }
+      const li = line.match(MD_LI);
       if (li) {
         flushPara();
         const ordered = /\d/.test(li[2]);
-        const depth = Math.floor(li[1].replace(/\t/g, '  ').length / 2);
-        if (!list || list.ordered !== ordered) { list = { ordered, node: el(ordered ? 'ol' : 'ul') }; root.append(list.node); }
-        const task = li[3].match(/^\[([ xX])\]\s+(.*)$/);
-        list.node.append(el('li', { class: depth ? `md-depth-${Math.min(depth, 4)}` : null },
-          task ? [task[1].trim() ? '☑ ' : '☐ ', ...mdInline(task[2])] : mdInline(li[3])));
+        const list = el(ordered ? 'ol' : 'ul');
+        const startNum = ordered ? Number(li[2].match(/\d+/)[0]) : 1;
+        if (startNum !== 1) list.setAttribute('start', String(startNum));
+        const baseInd = mdIndent(line);
+        while (i < lines.length) {
+          const m = lines[i].match(MD_LI);
+          if (!m || mdIndent(lines[i]) > baseInd + 1 || /\d/.test(m[2]) !== ordered) break;
+          const ind = mdIndent(lines[i]);
+          const ci = ind + m[2].length + m[3].length;
+          const body = [m[4]];
+          let j = i + 1;
+          while (j < lines.length) {
+            if (!lines[j].trim()) {
+              let k = j; while (k < lines.length && !lines[k].trim()) k++;
+              if (k < lines.length && mdIndent(lines[k]) > ind) { while (j < k) body.push(lines[j++]); continue; }
+              break;
+            }
+            if (mdIndent(lines[j]) > ind) { body.push(mdDedent(lines[j], Math.min(ci, mdIndent(lines[j])))); j++; }
+            else break;
+          }
+          const item = el('li');
+          const task = body[0].match(/^\[([ xX])\]\s+(.*)$/);
+          if (task) { body[0] = task[2]; item.append(task[1].trim() ? '☑ ' : '☐ '); }
+          mdBlocks(body, item);
+          const ps = [...item.children].filter((c) => c.tagName === 'P');
+          if (ps.length === 1 && item.firstElementChild === ps[0]) ps[0].replaceWith(...ps[0].childNodes);
+          list.append(item);
+          i = j;
+          while (i < lines.length && !lines[i].trim()) i++;  // blank lines between sibling items
+          if (i < lines.length && !(lines[i].match(MD_LI) && mdIndent(lines[i]) <= baseInd + 1)) break;
+        }
+        i--;
+        root.append(list);
         continue;
       }
-      if (list && /^\s{2,}\S/.test(line)) { list.node.lastChild.append(' ', ...mdInline(line.trim())); continue; }
-      flushList();
       para.push(line.trim());
     }
     flushPara();
     return root;
+  }
+
+  function renderMarkdown(src) {
+    return mdBlocks(String(src || '').replace(/\r\n?/g, '\n').split('\n'), el('div', { class: 'md' }));
   }
 
   function fmtDuration(ms) {
@@ -1879,7 +1921,7 @@
       el('span', { class: `badge state-badge ${STATE_CLS[t.state] || 'text-bg-secondary'}`, text: t.state.replace('_', ' ') }),
       el('span', { class: 'ts-objective', text: t.objective.split('\n')[0], title: t.objective }),
       el('span', { class: 'meta ms-auto', text: [total && `took ${total}`, t.requester && `by ${t.requester}`].filter(Boolean).join(' · ') }),
-      compact ? el('button', { class: 'btn btn-xs', type: 'button', id: 'btn-summary-enlarge', title: 'Open the summary in a large window', onclick: () => openSummaryModal() }, '⤢ Enlarge') : null);
+      compact ? el('button', { class: 'btn btn-xs', type: 'button', id: 'btn-summary-enlarge', title: 'Read the full task in a large window', onclick: () => openSummaryModal() }, '⤢ Read full task') : null);
     root.append(head, el('div', { class: `ts-outcome border-${o.cls}`, role: 'status', dataset: { outcome: t.state } }, o.text));
     const objImages = imageStrip(t.attachments, 'Images attached to the task:');
     if (objImages) root.append(objImages);
@@ -2250,7 +2292,25 @@
     const IS_LOCAL = document.body.dataset.localInstall === '1';
     let pending = null;  // {direction, snapshot, choices, preview, at}: the frozen, previewed transfer
     let busy = false;
+    let note = '';       // inline status text
+    let generation = 0;  // supersedes late responses
     const PREVIEW_MS = 10 * 60 * 1000;
+    const POLICY_LABELS = { model: ['Model', 'Agent default'], read_only: ['Read-only access', 'Agent default'],
+      timeout_seconds: ['Timeout (seconds)', 'Agent default'], max_turns: ['Maximum turns', 'Agent default'],
+      allowed_commands: ['Allowed commands', 'None'] };
+    const polVal = (v, dflt) => (v === undefined || v === null || (Array.isArray(v) && !v.length)) ? dflt
+      : Array.isArray(v) ? v.join(', ') : typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v);
+    // Expand a change into labelled rows; execution_policy is compared key by key.
+    function changeRows(c) {
+      if (c.field === 'execution_policy' && c.from && c.to && typeof c.from === 'object' && typeof c.to === 'object') {
+        const keys = [...new Set([...Object.keys(c.from), ...Object.keys(c.to)])];
+        return keys.filter((k) => JSON.stringify(c.from[k]) !== JSON.stringify(c.to[k])).map((k) => {
+          const [label, dflt] = POLICY_LABELS[k] || [k, 'Not set'];
+          return [label, polVal(c.from[k], dflt), polVal(c.to[k], dflt)];
+        });
+      }
+      return [[c.field, fmt(c.from), fmt(c.to)]];
+    }
     const fmt = (v) => (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v);
 
     async function loadTokens() {
@@ -2275,15 +2335,20 @@
           : `Not connected to ${c.server_url}.`;
       const box = clear($('#sync-conn'));
       box.append(el('span', { text }), c.connected ? el('button', { class: 'btn btn-xs ms-2', text: 'Disconnect', onclick: async () => {
-        try { await api('DELETE', '/api/local/settings-sync/connection'); pending = null; renderPreview(); loadConnection(); } catch (e) { fail(e); }
+        try { await api('DELETE', '/api/local/settings-sync/connection'); generation++; pending = null; note = ''; renderPreview(); loadConnection(); } catch (e) { fail(e); }
       } }) : null);
       $('#sync-http-wrap').classList.toggle('d-none', !c.server_url.startsWith('http://'));
-      $('#sync-pull').disabled = $('#sync-push').disabled = !c.connected;
+      $('#sync-pull').dataset.off = $('#sync-push').dataset.off = c.connected ? '0' : '1';
+      $('#sync-pull').disabled = $('#sync-push').disabled = !c.connected || busy;
     }
 
     function renderPreview() {
       const box = clear($('#sync-preview'));
-      if (!pending) return;
+      for (const id of ['sync-pull', 'sync-push']) { const b = $(`#${id}`); if (b && busy) b.disabled = true; else if (b) b.disabled = b.dataset.off === '1'; }
+      if (!pending) {
+        if (note) box.append(el('div', { class: 'sync-status', role: 'status', 'aria-live': 'polite', text: note }));
+        return;
+      }
       const { preview: p, direction } = pending;
       const where = direction === 'pull' ? 'this local copy' : 'the server';
       box.append(el('h6', { text: direction === 'pull' ? 'Copy from server to this local copy' : 'Push from this local copy to the server' }),
@@ -2305,7 +2370,14 @@
             el('option', { value: 'keep', text: `Keep ${where === 'the server' ? 'server' : 'local'} settings`, selected: e.choice === 'keep' ? true : null }),
             el('option', { value: 'replace', text: 'Replace with incoming', selected: e.choice === 'replace' ? true : null }));
           row.append(sel);
-          for (const c of e.changes) row.append(el('div', { class: 'w-100 meta', text: `${c.field}: ${fmt(c.from)} → ${fmt(c.to)}` }));
+          const [curLabel, inLabel] = direction === 'pull' ? ['Current local value', 'Incoming server value'] : ['Current server value', 'Incoming local value'];
+          const tbl = el('table', { class: 'table table-sm sync-diff w-100 mb-1' },
+            el('thead', {}, el('tr', {}, el('th', { text: 'Setting' }), el('th', { text: curLabel }), el('th', { text: inLabel }))));
+          const tb = el('tbody');
+          for (const c of e.changes) for (const [k, a, b] of changeRows(c)) tb.append(el('tr', {}, el('td', { text: k }), el('td', { text: a }), el('td', { text: b })));
+          tbl.append(tb);
+          row.append(tbl);
+          row.append(el('div', { class: 'w-100 meta', text: e.choice === 'keep' ? 'Detected conflict. This profile will stay unchanged.' : 'Detected conflict. This profile will be replaced.' }));
         }
         box.append(row);
       }
@@ -2317,42 +2389,66 @@
       }
       for (const w of p.warnings) box.append(el('div', { class: 'text-warning', text: w }));
       for (const b of p.blocked) box.append(el('div', { class: 'text-danger', text: b }));
-      box.append(el('div', { class: 'mt-2 d-flex gap-2' },
-        el('button', { class: 'btn btn-sm btn-primary', id: 'sync-apply', type: 'button', disabled: (p.blocked.length || busy) ? true : null,
-          text: direction === 'pull' ? 'Copy to this local copy' : 'Push to server', onclick: apply }),
-        el('button', { class: 'btn btn-sm btn-outline-secondary', type: 'button', text: 'Cancel', onclick: () => { pending = null; renderPreview(); } })));
+      box.append(el('div', { class: 'sync-actions' },
+        el('div', { class: 'meta', role: 'status', 'aria-live': 'polite',
+          text: note || (p.blocked.length ? 'Apply is unavailable until the problems above are resolved.' : 'Preview only. Click Apply to save these changes.') }),
+        el('div', { class: 'd-flex gap-2 mt-1' },
+          el('button', { class: 'btn btn-sm btn-primary', id: 'sync-apply', type: 'button', disabled: (p.blocked.length || busy) ? true : null,
+            text: direction === 'pull' ? 'Apply to this local copy' : 'Apply to server', onclick: apply }),
+          el('button', { class: 'btn btn-sm btn-outline-secondary', id: 'sync-cancel', type: 'button', disabled: busy ? true : null, text: 'Cancel',
+            onclick: () => { generation++; pending = null; note = ''; renderPreview(); } }))));
     }
 
     async function start(direction, choices) {
       if (busy) return;
       if (state.draftDirty) { toast('Save or discard your unsaved default lineup first.', 'warn'); return; }
-      busy = true;
+      busy = true; note = 'Preparing preview…'; renderPreview();
+      const gen = ++generation;
       try {
         const r = await api('POST', '/api/local/settings-sync/preview', { direction, choices });
+        if (gen !== generation) return;
         pending = { direction, snapshot: r.snapshot, choices: r.preview.choices, preview: r.preview, at: Date.now() };
-        renderPreview();
-      } catch (e) { fail(e); } finally { busy = false; }
+        note = '';
+      } catch (e) {
+        if (gen !== generation) return;
+        pending = null; note = `Preview failed: ${e.message || e}`; fail(e);
+      } finally { if (gen === generation) { busy = false; renderPreview(); } }
     }
-    const refresh = () => start(pending.direction, pending.choices);  // a new preview, a new ticket
+    // A choice changed: the old ticket no longer matches, so drop it until the new preview arrives.
+    const refresh = () => {
+      const dir = pending.direction;
+      const choices = JSON.parse(JSON.stringify(pending.choices));
+      pending = null;
+      return start(dir, choices);
+    };
 
     async function apply() {
       if (busy || !pending) return;
+      if (state.draftDirty) { toast('Save or discard your unsaved default lineup first.', 'warn'); return; }
       if (Date.now() - pending.at > PREVIEW_MS) { toast('The preview expired; reviewing again.', 'warn'); return refresh(); }
-      busy = true; renderPreview();
+      busy = true; note = 'Applying…'; renderPreview();
       const p = pending;
+      const gen = ++generation;
+      let again = false;
       try {
         const r = await api('POST', '/api/local/settings-sync/apply',
           { direction: p.direction, snapshot: p.snapshot, choices: p.choices, ticket: p.preview.ticket });
         pending = null;
+        const dest = p.direction === 'pull' ? 'this local copy' : 'the server';
+        note = `Saved to ${dest}: ${r.result.created} profile(s) added, ${r.result.updated} updated${r.result.lineup_changed ? ', lineup changed' : ''}.`;
         toast(`Done: ${r.result.created} profile(s) added, ${r.result.updated} updated${r.result.lineup_changed ? ', lineup changed' : ''}.`, 'ok');
         await loadAgents();
       } catch (e) {
         if (e.status === 409 || (e.data && e.data.uncertain)) {
           toast(`${e.message} Review the new preview before applying.`, 'warn');
-          busy = false; return refresh();
+          pending = null; again = true;
+          const choices = JSON.parse(JSON.stringify(p.choices));
+          busy = false; start(p.direction, choices);
+          return;
         }
+        note = `Not saved: ${e.message || e}`;
         fail(e);
-      } finally { busy = false; renderPreview(); }
+      } finally { if (!again) { busy = false; renderPreview(); } }
     }
 
     async function init() {

@@ -770,7 +770,7 @@ def run_flows(page, servers, plain, repo, work, real_agents):
         # the bottom panel flips from the live log to the summary when the task finishes
         expect(page.locator("#tabbtn-tasksummary")).to_have_class(re.compile(r"\bactive\b"), timeout=60000)
         expect(summary.locator(".ts-outcome")).to_contain_text("No files were changed", timeout=15000)
-        expect(summary.locator(".ts-reply h3")).to_have_text("Research notes")
+        expect(summary.locator(".ts-reply h1")).to_have_text("Research notes")
         expect(summary.locator(".ts-reply strong")).to_have_text("one")
         expect(summary.locator(".ts-reply a[href='https://example.com/docs']")).to_have_attribute("rel", "noopener noreferrer")
         expect(summary.locator(".ts-reply table td").first).to_have_text("one")
@@ -782,7 +782,7 @@ def run_flows(page, servers, plain, repo, work, real_agents):
         page.screenshot(path=str(SHOT_DIR / "06c-task-summary.png"))
         page.click("#btn-summary-enlarge")
         expect(page.locator("#summary-modal")).to_be_visible()
-        expect(page.locator("#summary-modal-body .ts-reply h3")).to_have_text("Research notes")
+        expect(page.locator("#summary-modal-body .ts-reply h1")).to_have_text("Research notes")
         page.screenshot(path=str(SHOT_DIR / "06d-task-summary-modal.png"))
         page.locator("#summary-modal .btn-close").click()
         expect(page.locator("#summary-modal")).to_be_hidden()
