@@ -72,6 +72,10 @@ class Task(models.Model):
     can_follow_up = models.BooleanField(default=False)
     # images sent with the objective: [{"name", "file", "media_type", "size"}] (files in attachments_dir)
     attachments = models.JSONField(default=list, blank=True)
+    # the latest review step's outcome: {"passed", "verdict", "step", "role", "round"} ({}: no review ran)
+    review_outcome = models.JSONField(default=dict, blank=True)
+    # the engine can run the team again on the latest review's findings
+    can_rework = models.BooleanField(default=False)
 
     class Meta:
         ordering = ["-created_at"]
@@ -108,6 +112,10 @@ class TaskAssignment(models.Model):
     message = models.TextField(blank=True, max_length=20000)
     # images sent with the follow-up message (same records as Task.attachments)
     attachments = models.JSONField(default=list, blank=True)
+    # 1 for the team as submitted; each rework round runs the team again with the next number
+    round = models.PositiveIntegerField(default=1)
+    rework_of = models.PositiveIntegerField(null=True, blank=True)  # the review step whose findings it reworks
+    verdict = models.CharField(max_length=32, blank=True)  # review steps: approve | changes_requested | missing
 
     class Meta:
         ordering = ["order"]

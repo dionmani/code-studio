@@ -66,6 +66,7 @@ urlpatterns = [
     path("api/tasks/<uuid:task_id>/events", agents.task_events),
     path("api/tasks/<uuid:task_id>/cancel", agents.task_cancel),
     path("api/tasks/<uuid:task_id>/followup", agents.task_followup),
+    path("api/tasks/<uuid:task_id>/rework", agents.task_rework),
     path("api/tasks/<uuid:task_id>/images/<str:name>", agents.task_image),
     path("api/tasks/<uuid:task_id>/changes", agents.task_changes),
     path("api/tasks/<uuid:task_id>/approve", agents.task_approve),

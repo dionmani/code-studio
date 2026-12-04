@@ -230,6 +230,15 @@
           <button class="btn btn-sm btn-outline-danger" id="btn-reject">Reject</button>
           <button class="btn btn-sm btn-outline-warning ms-auto" id="btn-cancel-task">Cancel task</button>
         </div>
+        <div id="rework-box" class="d-none mt-3">
+          <h6 class="section-title text-danger">Did not pass review</h6>
+          <form id="rework-form">
+            <div id="rework-why" class="meta mb-1"></div>
+            <textarea id="rework-message" class="form-control form-control-sm mb-1" rows="2" maxlength="20000"
+                      placeholder="Optional: add guidance for this round…"></textarea>
+            <button class="btn btn-sm btn-danger w-100" id="btn-rework" type="submit">↻ Send findings back through the team</button>
+          </form>
+        </div>
         <div id="followup-box" class="d-none mt-3">
           <h6 class="section-title">Follow up</h6>
           <div id="followup-unavailable" class="meta d-none"></div>

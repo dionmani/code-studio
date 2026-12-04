@@ -469,3 +469,147 @@ def test_generate_one_shot_text(eng, live_engine):
     assert eng.req("POST", "/generate", {"adapter": "fixture", "prompt": " "}).status_code == 400
     assert eng.req("POST", "/generate", {"adapter": "nope", "prompt": "x"}).status_code == 404
     assert eng.req("POST", "/generate", {"adapter": "antigravity", "prompt": "x"}).status_code == 409
+
+
+# ---- review gate and rework rounds ----
+
+def submit_team(eng, src, objective, roles=("architect", "implementer", "reviewer")):
+    r = eng.req("POST", "/tasks", {"objective": objective, "project": {"id": 1, "name": "p", "root": str(src)},
+                                   "assignments": [{"adapter": "fixture", "role": role,
+                                                    "policy": {"read_only": role != "implementer"}}
+                                                   for role in roles]})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+@pytest.mark.parametrize("text,verdict", [
+    ("1. fine\nVERDICT: APPROVE", "approve"),
+    ("**VERDICT:** APPROVED", "approve"),
+    ("Verdict - pass", "approve"),
+    ("VERDICT: LGTM ✅", "approve"),
+    ("VERDICT: SUCCESS.", "approve"),
+    ("VERDICT: CHANGES REQUESTED", "changes_requested"),
+    ("VERDICT: APPROVE with changes", "changes_requested"),
+    ("VERDICT: not approved", "changes_requested"),
+    ("VERDICT: REJECT", "changes_requested"),
+    ("Looks good to me.", "missing"),
+    ("", "missing"),
+    ("VERDICT: APPROVE\n...re-checked...\nVERDICT: CHANGES REQUESTED", "changes_requested"),
+    ("VERDICT: CHANGES REQUESTED\nafter the fix:\nFinal verdict: approve", "approve"),
+])
+def test_parse_verdict(text, verdict):
+    from agent_engine.tasks import parse_verdict
+    assert parse_verdict(text) == verdict
+
+
+def test_rework_prompt_carries_findings():
+    from agent_engine.tasks import build_prompt, step_summary
+
+    rev = step_summary({"index": 2, "role": "reviewer", "adapter": "codex",
+                        "result": "1. high: off-by-one in a.py:3\nVERDICT: CHANGES REQUESTED"}, "succeeded")
+    rework = {"round": 2, "review": rev, "verdict": "changes_requested", "message": "focus on a.py"}
+    arch = build_prompt("architect", "do it", [], True, "Files changed so far", rework=rework)
+    assert "rework round 2" in arch and "off-by-one in a.py:3" in arch and "focus on a.py" in arch
+    assert ".codestudio-task/step-03-reviewer.md" in arch and "Files changed so far" in arch
+    impl = build_prompt("implementer", "do it", [], False, rework=rework)
+    assert "fixed or not fixed" in impl
+    again = build_prompt("reviewer", "do it", [], True, rework=rework)
+    assert "whether it is resolved" in again and "VERDICT: APPROVE" in again
+    # any review-like role is asked for a verdict, not only "reviewer"
+    assert "VERDICT: APPROVE" in build_prompt("security critic", "do it", [], True)
+
+
+def test_approved_review_runs_once(eng, src):
+    tid = submit_team(eng, src, "@implementer WRITE a.txt <<< fixed\n@reviewer REPLY ok\\nVERDICT: APPROVE")
+    t = wait_state(eng, tid, {"awaiting_review", "failed"})
+    assert t["state"] == "awaiting_review", t
+    assert len(t["assignments"]) == 3 and t["assignments"][2]["verdict"] == "approve"
+    assert t["review"] == {"passed": True, "verdict": "approve", "step": 2, "role": "reviewer", "round": 1}
+    assert t["can_rework"] is False
+    assert eng.req("POST", f"/tasks/{tid}/rework", {}).status_code == 409
+
+
+def test_rejected_review_reworks_once_automatically(eng, src):
+    tid = submit_team(eng, src, "@implementer#1 WRITE a.txt <<< first\n"
+                                "@implementer#2 WRITE a.txt <<< second\n"
+                                "@reviewer#1 REPLY 1. high: wrong text\\nVERDICT: CHANGES REQUESTED\n"
+                                "@reviewer#2 REPLY all resolved\\nVERDICT: APPROVE")
+    t = wait_state(eng, tid, {"awaiting_review", "failed"})
+    assert t["state"] == "awaiting_review", t
+    a = t["assignments"]
+    assert [(x["role"], x["round"], x["status"]) for x in a] == [
+        ("architect", 1, "succeeded"), ("implementer", 1, "succeeded"), ("reviewer", 1, "succeeded"),
+        ("architect", 2, "succeeded"), ("implementer", 2, "succeeded"), ("reviewer", 2, "succeeded")]
+    assert a[2]["verdict"] == "changes_requested" and a[5]["verdict"] == "approve"
+    assert all(x["rework_of"] == 2 for x in a[3:])
+    assert t["review"]["passed"] is True and t["review"]["round"] == 2
+    ev = events_of(eng, tid)
+    rework = [e for e in ev if e["type"] == "task.rework"]
+    assert len(rework) == 1 and rework[0]["payload"]["auto"] is True and rework[0]["payload"]["round"] == 2
+    # the edits accumulate in one change set
+    changes = {c["path"]: c for c in eng.req("GET", f"/tasks/{tid}/changes").json()["changes"]}
+    assert "+second" in changes["a.txt"]["diff"]
+
+
+def test_second_rejection_stops_then_user_sends_back(eng, src, live_engine):
+    tid = submit_team(eng, src, "@implementer WRITE a.txt <<< attempt\n"
+                                "@reviewer REPLY 1. still wrong\\nVERDICT: CHANGES REQUESTED\n"
+                                "@reviewer#3 REPLY good now\\nVERDICT: APPROVE")
+    t = wait_state(eng, tid, {"awaiting_review", "failed"})
+    assert t["state"] == "awaiting_review" and len(t["assignments"]) == 6  # exactly one automatic round
+    assert t["review"] == {"passed": False, "verdict": "changes_requested", "step": 5, "role": "reviewer",
+                           "round": 2}
+    assert t["can_rework"] is True
+    assert eng.req("POST", f"/tasks/{tid}/rework", {"policies": [None]}).status_code == 400  # wrong length
+
+    r = eng.req("POST", f"/tasks/{tid}/rework", {"message": "SAY user note", "policies": [
+        None, {"profile": "Impl v2", "policy": {"timeout_seconds": 120}}, None]})
+    assert r.status_code == 200, r.text
+    t = wait_state(eng, tid, {"awaiting_review", "failed"})
+    a = t["assignments"]
+    assert len(a) == 9 and all(x["round"] == 3 and x["rework_of"] == 5 for x in a[6:])
+    assert a[7]["profile"] == "Impl v2" and a[7]["policy"]["timeout_seconds"] == 120
+    assert t["review"]["passed"] is True and t["can_rework"] is False
+    # the user's message reached the round, and a manual round never starts another one by itself
+    texts = [e["payload"].get("text", "") for e in events_of(eng, tid) if e["payload"].get("assignment") == 6]
+    assert "user note" in texts
+    handoff = live_engine.config.engine_dir / "workspaces" / tid / "work" / ".codestudio-task" / "task.json"
+    steps = json.loads(handoff.read_text(encoding="utf-8"))["steps"]
+    assert [s["round"] for s in steps] == [1, 1, 1, 2, 2, 2, 3, 3, 3]
+
+
+def test_missing_verdict_counts_as_not_passed(eng, src):
+    tid = submit_team(eng, src, "@reviewer REPLY looks fine", roles=("implementer", "reviewer"))
+    t = wait_state(eng, tid, {"awaiting_review", "completed", "failed"})
+    assert len(t["assignments"]) == 4 and t["review"]["verdict"] == "missing" and t["review"]["passed"] is False
+
+
+def test_no_reviewer_or_failed_step_means_no_rework(eng, src):
+    tid = submit_team(eng, src, "WRITE a.txt <<< x", roles=("implementer",))
+    t = wait_state(eng, tid, {"awaiting_review", "failed"})
+    assert len(t["assignments"]) == 1 and t["review"] is None and t["can_rework"] is False
+    tid = submit_team(eng, src, "@implementer FAIL broke\n@reviewer REPLY VERDICT: CHANGES REQUESTED",
+                      roles=("implementer", "reviewer"))
+    t = wait_state(eng, tid, {"failed"})
+    assert len(t["assignments"]) == 2 and t["assignments"][1]["status"] == "skipped" and t["review"] is None
+
+
+def test_cancel_during_rework_round(eng, src):
+    tid = submit_team(eng, src, "@reviewer#1 REPLY VERDICT: CHANGES REQUESTED\n@implementer#2 SLEEP 60",
+                      roles=("implementer", "reviewer"))
+    wait_for(lambda: (lambda t: len(t["assignments"]) == 4 and t["assignments"][2]["status"] == "running")(
+        eng.req("GET", f"/tasks/{tid}").json()), timeout=30)
+    eng.req("POST", f"/tasks/{tid}/cancel", {})
+    t = wait_state(eng, tid, {"cancelled"}, timeout=20)
+    assert len(t["assignments"]) == 4 and t["assignments"][3]["status"] in ("cancelled", "skipped")
+    # the round-1 review still stands, so the user can send its findings back again
+    assert t["review"]["passed"] is False and t["can_rework"] is True
+
+
+def test_rework_refused_after_decision(eng, src):
+    tid = submit_team(eng, src, "@implementer WRITE a.txt <<< y\n@reviewer REPLY VERDICT: CHANGES REQUESTED",
+                      roles=("implementer", "reviewer"))
+    wait_state(eng, tid, {"awaiting_review"})
+    eng.req("POST", f"/tasks/{tid}/approve", {"decision": "rejected"})
+    r = eng.req("POST", f"/tasks/{tid}/rework", {})
+    assert r.status_code == 409 and "cannot be reworked" in r.text

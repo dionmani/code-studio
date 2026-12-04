@@ -1871,13 +1871,23 @@
 
   // One plain-language sentence for the outcome.
   function outcomeLine(t) {
-    const o = baseOutcome(t);
+    const o = reviewOutcome(t, baseOutcome(t));
     // the latest Verify step decides whether the work was shown to pass its checks
     const lastCheck = [...t.assignments].reverse().find((a) => a.stats && typeof a.stats.checks_total === 'number');
     if (lastCheck && TERMINAL.has(t.state) && lastCheck.stats.checks_failed)
       return { cls: 'danger', text: `${o.text} Checks failed in step ${lastCheck.order + 1}: ${lastCheck.stats.checks_failed} of ${lastCheck.stats.checks_total}.` };
     if (lastCheck && TERMINAL.has(t.state)) return { ...o, text: `${o.text} All checks passed in step ${lastCheck.order + 1}.` };
     return o;
+  }
+  // Review gate: did the latest review step approve the work?
+  function reviewOutcome(t, o) {
+    const r = t.review_outcome;
+    if (!r || !TERMINAL.has(t.state) || ['failed', 'cancelled', 'interrupted', 'engine_offline'].includes(t.state)) return o;
+    const where = `step ${r.step + 1}${r.round > 1 ? `, round ${r.round}` : ''}`;
+    if (r.passed) return { ...o, text: `${o.text} The ${r.role || 'reviewer'} approved the work (${where}).` };
+    const why = r.verdict === 'missing' ? 'gave no APPROVE verdict' : 'requested changes';
+    const next = t.can_rework ? ' You can send its findings back through the team below.' : '';
+    return { cls: 'danger', text: `Did not pass review: the ${r.role || 'reviewer'} ${why} (${where}).${next} ${o.text}` };
   }
   function baseOutcome(t) {
     const n = (t.changes_summary || []).length;
@@ -1899,6 +1909,8 @@
     }
   }
 
+  const VERDICT_LABEL = { approve: 'approved', changes_requested: 'changes requested', missing: 'no verdict' };
+  const VERDICT_CLS = { approve: 'text-bg-success', changes_requested: 'text-bg-danger', missing: 'text-bg-warning' };
   const STEP_LABEL = { succeeded: 'done', failed: 'failed', timed_out: 'timed out', cancelled: 'cancelled', skipped: 'skipped', pending: 'waiting', running: 'working…' };
   const STEP_CLS = { succeeded: 'text-bg-success', failed: 'text-bg-danger', timed_out: 'text-bg-danger', cancelled: 'text-bg-secondary', skipped: 'text-bg-secondary', pending: 'text-bg-secondary', running: 'text-bg-primary' };
 
@@ -1930,7 +1942,13 @@
     if (replies.length > 1) root.append(el('div', { class: 'ts-actions' },
       el('button', { class: 'btn btn-xs', type: 'button', onclick: () => copyText(replies.map((a) => `## Step ${a.order + 1}: ${a.role}\n\n${a.result}`).join('\n\n'), 'All replies') }, '⧉ Copy all replies')));
 
+    let shownRound = 1;
     for (const a of t.assignments) {
+      if ((a.round || 1) > shownRound) {
+        shownRound = a.round;
+        root.append(el('div', { class: 'ts-round', dataset: { round: a.round } },
+          `Round ${a.round}: rework of step ${a.rework_of + 1}'s review findings`));
+      }
       const st = a.stats || {};
       const facts = [fmtDuration(span(a.started_at, a.finished_at)) || (st.duration_ms ? fmtDuration(st.duration_ms) : ''),
         st.num_turns ? `${st.num_turns} turn${st.num_turns === 1 ? '' : 's'}` : '',
@@ -1942,6 +1960,7 @@
           a.followup_of !== null && a.followup_of !== undefined ? el('span', { class: 'badge text-bg-info', title: 'Continued the conversation of an earlier step', text: `follow-up to step ${a.followup_of + 1}` }) : null,
           el('span', { class: 'meta', text: `${shortAgentLabel(a.adapter)}${a.profile ? ` · ${a.profile}` : ''}` }),
           el('span', { class: `badge ${STEP_CLS[a.status] || 'text-bg-secondary'}`, text: STEP_LABEL[a.status] || a.status }),
+          a.verdict ? el('span', { class: `badge ${VERDICT_CLS[a.verdict] || 'text-bg-secondary'}`, dataset: { verdict: a.verdict }, text: VERDICT_LABEL[a.verdict] || a.verdict }) : null,
           typeof st.checks_total === 'number' ? el('span', { class: `badge ${st.checks_failed ? 'text-bg-danger' : 'text-bg-success'}`, dataset: { checks: st.checks_failed ? 'failed' : 'passed' },
             text: st.checks_failed ? `${st.checks_failed} of ${st.checks_total} checks failed` : `${st.checks_total} check${st.checks_total === 1 ? '' : 's'} passed` }) : null,
           el('span', { class: 'meta ms-auto', text: facts }),
@@ -1999,9 +2018,17 @@
     if (t.assignments && t.assignments.length) {
       const ol = document.createElement('ol');
       ol.className = 'rm-steps';
+      let listedRound = 1;
       for (const a of t.assignments) {
+        if ((a.round || 1) > listedRound) {
+          listedRound = a.round;
+          const sep = document.createElement('li');
+          sep.className = 'rm-round';
+          sep.textContent = `Round ${a.round} (rework)`;
+          ol.append(sep);
+        }
         const li = document.createElement('li');
-        li.className = `rm-step rm-${a.status}`;
+        li.className = `rm-step rm-${a.status}${a.verdict && a.verdict !== 'approve' ? ' rm-rejected' : ''}`;
         li.setAttribute('role', 'button');
         li.tabIndex = 0;
         li.title = `View this step's output (${stepFileName(a)})`;
@@ -2014,7 +2041,7 @@
         role.textContent = a.role;
         const st = document.createElement('span');
         st.className = 'rm-status';
-        st.textContent = String(a.status).replace(/_/g, ' ');
+        st.textContent = String(a.status).replace(/_/g, ' ') + (a.verdict ? ` · ${VERDICT_LABEL[a.verdict] || a.verdict}` : '');
         li.append(dot, role, st);
         ol.append(li);
       }
@@ -2036,6 +2063,8 @@
     const out = [`# Step ${a.order + 1}: ${a.role}`, '', `- Agent: ${agent}`, `- Status: ${a.status}`];
     if (a.read_only) out.push('- Read-only: yes');
     if (a.followup_of !== null && a.followup_of !== undefined) out.push(`- Follow-up to step ${a.followup_of + 1}`);
+    if ((a.round || 1) > 1) out.push(a.rework_of !== null && a.rework_of !== undefined ? `- Rework round ${a.round} (after the review in step ${a.rework_of + 1})` : `- Round ${a.round}`);
+    if (a.verdict) out.push(`- Verdict: ${VERDICT_LABEL[a.verdict] || a.verdict}`);
     if (a.message) out.push('', '## Follow-up message from the user', '', a.message);
     out.push('', '## Reply', '', a.result || '(no reply)');
     if (a.error && a.status !== 'succeeded') out.push('', '## Error', '', a.error);
@@ -2105,7 +2134,9 @@
     const key = `${t.id}:${t.assignments.length}`;  // a follow-up adds a step, so it notifies again
     if (notified.has(key) || !FINISH_MSG[t.state]) return;
     notified.add(key);
-    const [msg, kind] = FINISH_MSG[t.state];
+    let [msg, kind] = FINISH_MSG[t.state];
+    if (t.review_outcome && t.review_outcome.passed === false && ['awaiting_review', 'completed'].includes(t.state))
+      [msg, kind] = ['Task finished: did not pass review', 'err'];
     const title = t.objective.split('\n')[0];
     toast(`${msg}: "${title.length > 60 ? title.slice(0, 60) + '…' : title}"`, kind,
       { label: 'View summary', onClick: () => selectTask(t.id, { summary: true }) });
@@ -2175,6 +2206,7 @@
     renderReviewMeta(t);
     $('#btn-cancel-task').classList.toggle('d-none', TERMINAL.has(t.state));
     renderFollowUp(t);
+    renderRework(t);
     const canReview = t.state === 'awaiting_review';
     $('#btn-approve').classList.toggle('d-none', !canReview);
     $('#btn-reject').classList.toggle('d-none', !canReview);
@@ -2197,6 +2229,34 @@
     } else box.append(el('div', { class: 'empty', text: TERMINAL.has(t.state) ? 'No changes.' : 'Agents are working… changes appear here for review.' }));
     show();
   }
+
+  // ---------- rework: send a rejecting review's findings back through the whole team ----------
+  function renderRework(t) {
+    const box = $('#rework-box');
+    const show = Boolean(t.can_rework && TERMINAL.has(t.state));
+    box.classList.toggle('d-none', !show);
+    if (!show) return;
+    const r = t.review_outcome || {};
+    if (box.dataset.task !== t.id) $('#rework-message').value = '';
+    box.dataset.task = t.id;
+    $('#rework-why').textContent = `The ${r.role || 'reviewer'} in step ${r.step + 1}${r.round > 1 ? ` (round ${r.round})` : ''} `
+      + `${r.verdict === 'missing' ? 'gave no APPROVE verdict' : 'requested changes'}. Run the whole team again on its findings, `
+      + 'in the same working copy: step 1 first, then each later step.';
+  }
+  $('#rework-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = state.currentTask;
+    if (!id) return;
+    const btn = $('#btn-rework');
+    btn.disabled = true;
+    try {
+      await api('POST', `/api/tasks/${id}/rework`, { message: $('#rework-message').value.trim() });
+      $('#rework-message').value = '';
+      toast('Findings sent back through the team', 'ok');
+      await loadTasks();
+      selectTask(id, { summary: false });
+    } catch (err) { fail(err); afterTaskUpdate(id); } finally { btn.disabled = false; }
+  });
 
   // ---------- follow-up: continue a step's conversation in the same working copy ----------
   function renderFollowUp(t) {

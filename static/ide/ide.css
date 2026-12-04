@@ -217,3 +217,9 @@ body.resizing-row, body.resizing-row * { cursor: row-resize !important; }
 .systerm-status { color: #9aa0a6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .systerm-host { flex: 1; min-height: 0; padding: 4px 0 0 8px; }
 .systerm-host .xterm { height: 100%; }
+
+/* review gate: rework rounds */
+.ts-round { margin: 10px 0 6px; padding: 3px 8px; font-size: .8rem; font-weight: 600; color: var(--bs-danger-text-emphasis, #ea868f);
+  border-top: 1px dashed var(--cs-border); }
+.review-meta .rm-round { font-size: .72rem; text-transform: uppercase; letter-spacing: .04em; opacity: .75; padding: 6px 0 2px 2px; }
+.review-meta .rm-step.rm-rejected .rm-status { color: var(--bs-danger, #dc3545); }

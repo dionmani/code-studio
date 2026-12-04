@@ -20,7 +20,7 @@ from files.fsutil import atomic_write, sha256_file
 from projects.paths import PathSecurityError, project_root, resolve, split_relative
 
 from .engine_client import EngineClient, EngineError
-from .models import AgentAdapter, ChangeSet, Task, TaskAssignment, TaskEvent
+from .models import AgentAdapter, AgentProfile, ChangeSet, Task, TaskAssignment, TaskEvent
 
 
 def _ts(value) -> datetime:
@@ -60,6 +60,11 @@ def store_event(task: Task, ev: dict) -> TaskEvent | None:
         Task.objects.filter(pk=task.pk, last_event_seq__lt=seq).update(last_event_seq=seq)
         task.last_event_seq = seq
     if ev.get("type") == "task.state" and payload.get("state"):
+        if "review" in payload:  # the final state carries the review result: store it with the state
+            review = _review_outcome(payload["review"])
+            if review != task.review_outcome:
+                task.review_outcome = review
+                task.save(update_fields=["review_outcome"])
         apply_engine_state(task, {"state": payload["state"], "error": payload.get("error")})
     return obj
 
@@ -89,6 +94,7 @@ def apply_engine_state(task: Task, data: dict) -> None:
 
 
 MAX_REPLY_CHARS = 60_000
+VERDICTS = ("approve", "changes_requested", "missing")
 _STAT_KEYS = ("num_turns", "duration_ms", "cost_usd", "is_error", "subtype", "checks_total", "checks_failed")
 
 
@@ -109,7 +115,22 @@ def _assignment_fields(a: dict) -> dict:
         "session_id": str(a.get("session_id") or "")[:200],
         "followup_of": a["followup_of"] if isinstance(a.get("followup_of"), int) else None,
         "message": redact_text(str(a.get("message") or ""))[:20000],
+        "round": a["round"] if isinstance(a.get("round"), int) and a["round"] > 0 else 1,
+        "rework_of": a["rework_of"] if isinstance(a.get("rework_of"), int) else None,
+        "verdict": a["verdict"] if a.get("verdict") in VERDICTS else "",
     }
+
+
+def _review_outcome(review) -> dict:
+    """The engine's review result, reduced to known, typed fields."""
+    if not isinstance(review, dict) or review.get("verdict") not in VERDICTS:
+        return {}
+    out = {"passed": review.get("passed") is True, "verdict": review["verdict"],
+           "role": str(review.get("role") or "")[:64]}
+    for k in ("step", "round"):
+        if isinstance(review.get(k), int) and not isinstance(review.get(k), bool):
+            out[k] = review[k]
+    return out
 
 
 def sync_task(task: Task, client: EngineClient | None = None) -> dict | None:
@@ -128,15 +149,23 @@ def sync_task(task: Task, client: EngineClient | None = None) -> dict | None:
     for a in data.get("assignments", []):
         fields = _assignment_fields(a)
         if not task.assignments.filter(order=a.get("index")).update(**fields) and isinstance(a.get("index"), int):
-            # a follow-up the IDE has not recorded yet (e.g. its response was lost)
-            src = task.assignments.filter(order=a.get("followup_of")).first()
-            TaskAssignment.objects.create(task=task, order=a["index"], profile=src.profile if src else None,
+            # a step the IDE has not recorded yet: a rework round (the engine adds those itself),
+            # or a follow-up whose response was lost
+            if isinstance(a.get("rework_of"), int):
+                profile = AgentProfile.objects.filter(name=str(a.get("profile") or "")).first()
+            else:
+                src = task.assignments.filter(order=a.get("followup_of")).first()
+                profile = src.profile if src else None
+            TaskAssignment.objects.create(task=task, order=a["index"], profile=profile,
                                           adapter_identifier=str(a.get("adapter") or "")[:64],
                                           role=str(a.get("role") or "")[:64], **fields)
-    can = bool(data.get("can_follow_up"))
-    if can != task.can_follow_up:
-        task.can_follow_up = can
-        task.save(update_fields=["can_follow_up"])
+    flags = {"can_follow_up": bool(data.get("can_follow_up")), "can_rework": bool(data.get("can_rework")),
+             "review_outcome": _review_outcome(data.get("review"))}
+    changed = [k for k, v in flags.items() if getattr(task, k) != v]
+    for k in changed:
+        setattr(task, k, flags[k])
+    if changed:
+        task.save(update_fields=changed)
     changes = data.get("changes_summary")
     if isinstance(changes, list) and changes != task.changes_summary:
         task.changes_summary = [{k: c.get(k) for k in ("path", "action", "binary", "sensitive", "size")}

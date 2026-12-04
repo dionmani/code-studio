@@ -175,6 +175,21 @@ def create_app(config: EngineConfig | None = None) -> FastAPI:
             raise HTTPException(400, str(exc))
         return task.public()
 
+    @app.post("/tasks/{task_id}/rework")
+    async def rework(task_id: str, request: Request):
+        """Send the latest (non-approving) review's findings back through the whole team once more."""
+        task = get_task(task_id)
+        try:
+            payload = json.loads(await request.body() or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError("body must be a JSON object")
+            task = await asyncio.to_thread(manager.rework, task, payload)
+        except LookupError as exc:
+            raise HTTPException(409, str(exc))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+        return task.public()
+
     @app.get("/tasks/{task_id}/changes")
     async def changes(task_id: str):
         task = get_task(task_id)

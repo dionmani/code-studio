@@ -235,13 +235,14 @@ def test_summary_lists_each_step_and_changed_files(client_admin, plain_project, 
     reviewer = AgentProfile.objects.create(name="Fixture reviewer", adapter=fixture_profile.adapter, role="reviewer",
                                            execution_policy={"timeout_seconds": 60})
     r = client_admin.post(f"/api/projects/{plain_project.id}/tasks", {
-        "objective": "WRITE notes.txt <<< hi\nREPLY did the thing",
+        "objective": "WRITE notes.txt <<< hi\n@implementer REPLY did the thing\n@reviewer REPLY ok\\nVERDICT: APPROVE",
         "assignments": [{"profile_id": fixture_profile.id, "role": "implementer"},
                         {"profile_id": reviewer.id, "role": "reviewer"}]}, content_type="application/json")
     t = wait_task(client_admin, r.json()["id"], {"awaiting_review", "failed"})
     assert t["state"] == "awaiting_review", t
     assert [(a["order"], a["role"], a["status"], a["result"]) for a in t["assignments"]] == [
-        (0, "implementer", "succeeded", "did the thing"), (1, "reviewer", "succeeded", "did the thing")]
+        (0, "implementer", "succeeded", "did the thing"), (1, "reviewer", "succeeded", "ok\nVERDICT: APPROVE")]
+    assert t["review_outcome"]["passed"] is True and t["assignments"][1]["verdict"] == "approve"
     assert t["changes_summary"] == [{"path": "notes.txt", "action": "added", "binary": False, "sensitive": False,
                                      "size": 2}]
 
@@ -382,3 +383,80 @@ def test_project_checks_settings_and_verify_step(client_admin, plain_user, plain
     events = json.dumps(list(TaskEvent.objects.filter(task_id=tid).values_list("payload", flat=True)))
     assert "settings=plain.settings_test" in events
     assert {c["path"] for c in client_admin.get(f"/api/tasks/{tid}/changes").json()["changes"]} == {"out.txt"}
+
+
+# ---- review gate + rework rounds through the IDE -------------------------------------
+
+def submit_with_reviewer(client, project, fixture_profile, objective):
+    from agents_client.models import AgentProfile
+
+    reviewer = AgentProfile.objects.create(name="Gate reviewer", adapter=fixture_profile.adapter, role="reviewer",
+                                           execution_policy={"timeout_seconds": 60, "read_only": True})
+    r = client.post(f"/api/projects/{project.id}/tasks", {
+        "objective": objective,
+        "assignments": [{"profile_id": fixture_profile.id, "role": "implementer"},
+                        {"profile_id": reviewer.id, "role": "reviewer"}]}, content_type="application/json")
+    assert r.status_code in (200, 201), r.content
+    return r.json()["id"], reviewer
+
+
+@pytest.mark.django_db
+def test_failed_review_reworks_then_user_sends_back(client_admin, plain_project, fixture_profile, live_engine,
+                                                    workroot):
+    tid, reviewer = submit_with_reviewer(client_admin, plain_project, fixture_profile,
+                                         "@implementer WRITE r.txt <<< try\n"
+                                         "@reviewer REPLY 1. wrong\\nVERDICT: CHANGES REQUESTED\n"
+                                         "@reviewer#3 REPLY fixed\\nVERDICT: APPROVE")
+    t = wait_task(client_admin, tid, {"awaiting_review", "failed"})
+    assert t["state"] == "awaiting_review", t
+    # one automatic rework round ran, and its review still did not pass
+    assert [(a["order"], a["role"], a["round"], a["verdict"]) for a in t["assignments"]] == [
+        (0, "implementer", 1, None), (1, "reviewer", 1, "changes_requested"),
+        (2, "implementer", 2, None), (3, "reviewer", 2, "changes_requested")]
+    assert t["assignments"][2]["rework_of"] == 1 and t["assignments"][3]["profile"] == reviewer.name
+    assert t["review_outcome"] == {"passed": False, "verdict": "changes_requested", "role": "reviewer",
+                                   "step": 3, "round": 2}
+    assert t["can_rework"] is True
+
+    reviewer.enabled = False
+    reviewer.save()
+    post = lambda body: client_admin.post(f"/api/tasks/{tid}/rework", body, content_type="application/json")
+    r = post({})
+    assert r.status_code == 409 and "turned off" in r.json()["error"]
+    reviewer.enabled = True
+    reviewer.save()
+    r = post({"message": "please check r.txt"})
+    assert r.status_code == 200, r.content
+    t = wait_task(client_admin, tid, {"awaiting_review", "failed"})
+    assert [(a["round"], a["verdict"]) for a in t["assignments"][4:]] == [(3, None), (3, "approve")]
+    assert t["review_outcome"]["passed"] is True and t["can_rework"] is False
+    assert post({}).status_code == 409  # nothing left to send back
+
+
+@pytest.mark.django_db
+def test_rework_respects_project_access(client, plain_user, admin_user, plain_project, fixture_profile,
+                                        live_engine):
+    from django.test import Client
+
+    admin = Client()
+    admin.force_login(admin_user)
+    tid, _ = submit_with_reviewer(admin, plain_project, fixture_profile, "@reviewer REPLY no verdict")
+    wait_task(admin, tid, {"awaiting_review", "completed", "failed"})
+    assert client.post(f"/api/tasks/{tid}/rework", {}, content_type="application/json").status_code in (302, 401, 403)
+    client.force_login(plain_user)
+    assert client.post(f"/api/tasks/{tid}/rework", {}, content_type="application/json").status_code == 404
+
+
+@pytest.mark.django_db
+def test_final_state_event_stores_review_outcome(plain_project):
+    """The finish notification reads the task list, so the review result must land with the state itself."""
+    from agents_client import service
+
+    task = Task.objects.create(project=plain_project, objective="x", state="running", engine_task_id="e1")
+    service.store_event(task, {"seq": 1, "type": "task.state", "ts": 0, "payload": {
+        "state": "awaiting_review", "review": {"passed": False, "verdict": "changes_requested", "step": 3,
+                                               "role": "reviewer", "round": 2, "junk": "<x>"}}})
+    task.refresh_from_db()
+    assert task.state == "awaiting_review"
+    assert task.review_outcome == {"passed": False, "verdict": "changes_requested", "role": "reviewer",
+                                   "step": 3, "round": 2}

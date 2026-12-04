@@ -237,6 +237,7 @@ def _assignment_dict(a: TaskAssignment, full: bool) -> dict:
     d = {"order": a.order, "role": a.role, "adapter": a.adapter_identifier,
          "profile": a.profile.name if a.profile else None, "status": a.status, "read_only": a.read_only,
          "can_resume": bool(a.session_id), "followup_of": a.followup_of,
+         "round": a.round, "rework_of": a.rework_of, "verdict": a.verdict or None,
          "attachments": _images(a.task_id, a.attachments)}
     if full:  # the post-task summary: what each agent replied
         d.update(message=a.message, result=a.result, error=a.error, exit_code=a.exit_code, stats=a.stats,
@@ -251,6 +252,8 @@ def _task_dict(t: Task, events: bool = False, full: bool = False) -> dict:
          "updated_at": t.updated_at.isoformat(), "requester": t.requester.username if t.requester else None,
          "base_revision": t.base_revision, "last_event_seq": t.last_event_seq,
          "attachments": _images(t.id, t.attachments),
+         "review_outcome": t.review_outcome or None,
+         "can_rework": t.can_rework and t.state in FOLLOWUP_STATES,
          "assignments": [_assignment_dict(a, full) for a in t.assignments.select_related("profile")]}
     if full:
         d["started_at"] = t.started_at.isoformat() if t.started_at else None
@@ -521,6 +524,44 @@ def task_followup(request, task_id):
     task.save(update_fields=["state", "error", "finished_at", "can_follow_up", "updated_at"])
     record(request=request, action="task.followup", project=task.project, target=str(task.id),
            step=src.order, read_only=new["policy"].get("read_only"), images=len(images))
+    return _task_dict(task, full=True)
+
+
+@api_view(["POST"])
+def task_rework(request, task_id):
+    """Send the latest review's findings back through the whole team once more (after a review
+    that did not approve). The team works in the same staging copy, so its edits add up."""
+    task = _get_task(request.user, task_id)
+    data = json_body(request)
+    message = str(data.get("message") or "").strip()
+    if len(message) > 20000:
+        raise ApiError("message too long (max 20000 chars)")
+    service.sync_task(task)
+    task.refresh_from_db()
+    if not (task.can_rework and task.state in FOLLOWUP_STATES):
+        status = _follow_up_status(task)
+        raise ApiError(status["reason"] if not status["available"]
+                       else "The latest review did not ask for changes, so there is nothing to send back.", 409)
+    # each lineup step runs with its profile's current settings (model, time limit, commands)
+    policies = []
+    for a in task.assignments.select_related("profile").filter(round=1, followup_of__isnull=True):
+        if a.profile is None:
+            policies.append(None)  # profile deleted: the engine keeps the settings it ran with
+            continue
+        if not a.profile.enabled:
+            raise ApiError(f'Profile "{a.profile.name}" is turned off; turn it on to run the team again', 409)
+        policies.append({"profile": a.profile.name, "policy": a.profile.execution_policy})
+    payload = {"message": message, "policies": policies, "checks": _checks_payload(task.project)}
+    try:
+        result = EngineClient().rework(task.engine_task_id, payload)
+    except EngineError as exc:
+        _engine_error(exc)
+    task.state, task.error, task.finished_at = result.get("state", "queued"), "", None
+    task.save(update_fields=["state", "error", "finished_at", "updated_at"])
+    service.sync_task(task)  # records the new round's steps
+    task.refresh_from_db()
+    record(request=request, action="task.rework", project=task.project, target=str(task.id),
+           review_step=(task.review_outcome or {}).get("step"), message=bool(message))
     return _task_dict(task, full=True)
 
 

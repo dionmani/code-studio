@@ -89,6 +89,9 @@ class EngineClient:
         return self.request("POST", f"/tasks/{task_id}/followup", payload,
                             timeout=60 if payload.get("images") else None)
 
+    def rework(self, task_id: str, payload: dict) -> dict:
+        return self.request("POST", f"/tasks/{task_id}/rework", payload)
+
     def changes(self, task_id: str) -> dict:
         return self.request("GET", f"/tasks/{task_id}/changes", timeout=60)
 

@@ -114,14 +114,15 @@ task log says so.
   (up to 12 000 characters) in their prompt. A lineup with a Verify step needs `verify_commands`.
 
 ### `GET /tasks?project_id=` / `GET /tasks/{id}`
-Task record: `id, state, objective, project, assignments[{index, role, adapter, profile, policy, status, result, error, exit_code}], workspace, changes_summary, error, created_at, updated_at, started_at, finished_at, event_count`.
+Task record: `id, state, objective, project, assignments[{index, role, adapter, profile, policy, status, result, error, exit_code}], workspace, changes_summary, error, created_at, updated_at, started_at, finished_at, event_count, can_follow_up, can_rework, review, lineup, rework`.
+Assignments also carry `round` (1 = the team as submitted), and in rework rounds `rework_of` (the review step whose findings they rework); review steps carry `verdict`.
 
 States: `queued → preparing → running → awaiting_review | completed | failed | cancelled`, then `applied | rejected` after review; `interrupted` if the engine restarted mid-task.
 
 ### `GET /tasks/{id}/events?after=N&follow=1|0`
 `follow=1`: Server-Sent Events. Each frame is `id: <seq>`, `event: <type>`, `data: {"seq","type","ts","payload"}`; ends with `event: end` once the task is terminal; `: keepalive` comments every 15 s. `follow=0`: `{"events":[...],"state":...}`.
 
-Event types: `task.submitted`, `task.state`, `task.cancel_requested`, `workspace.ready`, `assignment.started`, `assignment.finished`, `agent.started`, `agent.system`, `agent.message`, `agent.thinking`, `agent.tool_use`, `agent.tool_result`, `agent.file_change`, `agent.usage`, `agent.result`, `agent.error`, `agent.stderr`, `agent.output`, `agent.raw`, `agent.finished`, `changes.ready`, `task.followup`. Payloads are secret-redacted and bounded.
+Event types: `task.submitted`, `task.state`, `task.cancel_requested`, `workspace.ready`, `assignment.started`, `assignment.finished`, `agent.started`, `agent.system`, `agent.message`, `agent.thinking`, `agent.tool_use`, `agent.tool_result`, `agent.file_change`, `agent.usage`, `agent.result`, `agent.error`, `agent.stderr`, `agent.output`, `agent.raw`, `agent.finished`, `changes.ready`, `task.followup`, `review.outcome`, `task.rework`. Payloads are secret-redacted and bounded.
 
 ### `POST /tasks/{id}/cancel`
 Kills the running adapter's whole process tree. `{"cancelled": true}`.
@@ -137,6 +138,24 @@ Each assignment records the conversation id its CLI reports (`session_id`; Codex
 it appears so a cancelled run can be continued. Resume commands: Claude Code `--resume <id>`, Codex `exec resume <id> -`, Antigravity
 `--conversation=<id>` (agy reports it on its `init` and `result` records). A finished task keeps its staging copy until it is applied, rejected,
 or idle for `CODE_STUDIO_ENGINE_WORKSPACE_RETENTION_DAYS` (default 7).
+
+### Review gate and rework rounds
+A step whose role contains `review`, `critic` or `audit` (not the Verify step) is asked to end with `VERDICT: APPROVE` or
+`VERDICT: CHANGES REQUESTED`. Its last VERDICT line is parsed into `verdict`: `approve` (APPROVE/APPROVED, PASS/PASSED, SUCCESS, LGTM, OK,
+with no negating words), `changes_requested` (anything else), or `missing` (no VERDICT line). Only `approve` passes.
+
+After a run, the last review step that ran sets the task's `review = {passed, verdict, step, role, round}` (event `review.outcome`).
+If it did not pass, the engine appends a fresh copy of the submitted lineup (`lineup`) as round N+1 in the same staging copy and runs it
+straight away (event `task.rework`): every step gets the review's findings, implementers must account for each one, and the reviewer
+re-checks them. This happens automatically once (`rework.auto_rounds`); if that round's review also fails the task finishes normally
+(`awaiting_review`/`completed`) with `review.passed = false` and `can_rework = true`. No review step in the lineup: no gate. A failed or
+cancelled step: no rework.
+
+### `POST /tasks/{id}/rework`
+Runs one more rework round on the latest review's findings (never starts further rounds by itself).
+Body: `{"message": "..."?, "policies": [{"profile", "policy"} | null, ...]? (one per lineup step: the profiles' current settings), "checks": {...}?}`.
+Allowed while `can_rework`. 400 = bad input, 409 = not possible now (latest review passed, running, applied/rejected, staging copy gone,
+step cap of 50 reached, task from before rework rounds).
 
 ### `GET /tasks/{id}/changes`
 ```json

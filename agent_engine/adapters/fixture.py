@@ -11,6 +11,7 @@ path as the CLI adapters, and interprets directives in the objective:
     FAIL <message>
     SAY <message>
     REPLY <final reply, \\n for newline>   (default: "fixture run complete")
+    @<role>[#<round>] <directive>      (only for that role, and rework round when given)
 
 Like the real CLIs it reports a session id (``system`` record) and, when
 resumed, says which session it continued, so follow-ups can be tested.
@@ -32,8 +33,25 @@ def safe(rel):
     if not (full == root or full.startswith(root + os.sep)):
         raise SystemExit("refusing to write outside workspace: " + rel)
     return full
+import re
 prompt = sys.stdin.read()
 reply = "fixture run complete"
+# "@<role>[#<round>] <directive>" applies only to that role (and rework round; the first round is 1)
+m = re.search(r"You are acting as the (.+?) on a software task", prompt)
+my_role = m.group(1).strip().lower() if m else ""
+m = re.search(r"This is rework round (\d+)", prompt)
+my_round = int(m.group(1)) if m else 1
+lines = []
+for line in prompt.splitlines():
+    s = line.strip()
+    if s.startswith("@"):
+        scope, _, rest = s[1:].partition(" ")
+        role, _, rnd = scope.partition("#")
+        if role.lower() != my_role or (rnd and int(rnd) != my_round):
+            continue
+        s = rest.strip()
+    lines.append(s)
+prompt = "\n".join(lines)
 resumed = sys.argv[1] if len(sys.argv) > 1 else None
 emit("system", session_id=resumed or uuid.uuid4().hex)
 if resumed:

@@ -99,6 +99,49 @@ def is_review_role(role) -> bool:
     return any(k in role for k in REVIEW_ROLE_KEYS)
 
 
+# Review gate: a review step's reply ends with "VERDICT: ...". Only a clear pass lets the work through;
+# anything else (changes requested, rejected, or no verdict at all) sends the findings back for rework.
+VERDICT_INSTRUCTION = "End with one line: 'VERDICT: APPROVE' or 'VERDICT: CHANGES REQUESTED'."
+VERDICT_RE = re.compile(r"^[^\n]{0,40}?\bverdict\b[*_`\s]*[:\-–—]\s*(.+?)\s*$", re.I | re.M)
+PASS_WORDS = {"approve", "approved", "pass", "passed", "success", "successful", "lgtm", "ok"}
+NOT_PASS_RE = re.compile(r"\b(not|no|changes?|reject\w*|fail\w*|request\w*|block\w*|needs?)\b", re.I)
+AUTO_REWORK_ROUNDS = 1  # automatic rework passes after a failed review; more are started by the user
+
+
+def parse_verdict(text: str | None) -> str:
+    """``approve``, ``changes_requested`` or ``missing`` (no VERDICT line). The last VERDICT line wins."""
+    found = VERDICT_RE.findall(text or "")
+    if not found:
+        return "missing"
+    value = found[-1].strip().lstrip("*_`:'\" ").strip()
+    first = re.match(r"[a-z]+", value, re.I)
+    if first and first.group(0).lower() in PASS_WORDS and not NOT_PASS_RE.search(value):
+        return "approve"
+    return "changes_requested"
+
+
+def rework_note(role: str, rnd: int, review: dict, verdict: str | None, message: str, read_only: bool,
+                budget: int) -> str:
+    """Tells a step of a rework round why it runs again and what the review found."""
+    why = "gave no verdict" if verdict == "missing" else "requested changes"
+    where = f" (full findings: {HANDOFF_DIR}/{review['file']})" if review.get("file") else ""
+    lines = [f"This is rework round {rnd} of this task. The {review['role']} step that reviewed the previous round "
+             f"{why}{where}. The staging copy still holds every edit made so far (listed below); this round runs "
+             "the whole team again to resolve the review's findings."]
+    if is_review_role(role):
+        lines.append("Re-review the work: check each earlier finding and say whether it is resolved, then report "
+                     "anything new. " + VERDICT_INSTRUCTION)
+    elif read_only:
+        lines.append("Base your reply on the findings: for a plan, a plan that resolves each one.")
+    else:
+        lines.append("Fix every finding unless you have a good reason not to. End your reply with a 'Review "
+                     "findings' section that lists each finding as fixed or not fixed, with the reason.")
+    if message:
+        lines.append("Message from the user about this round:\n" + message)
+    lines.append("\nFindings of the previous review:\n" + fit_replies([review], budget)[0])
+    return "\n".join(lines)
+
+
 def reply_limit(a: dict) -> int:
     if a["adapter"] == "verify":
         return CHECK_REPORT_IN_PROMPT
@@ -128,6 +171,11 @@ def step_markdown(a: dict) -> str:
         lines.append("- Read-only: yes")
     if a.get("followup_of") is not None:
         lines.append(f"- Follow-up to step {a['followup_of'] + 1}")
+    if a.get("round", 1) > 1:
+        lines.append(f"- Rework round {a['round']} (after the review in step {a['rework_of'] + 1})"
+                     if a.get("rework_of") is not None else f"- Round {a['round']}")
+    if a.get("verdict"):
+        lines.append(f"- Verdict: {a['verdict'].replace('_', ' ')}")
     if a.get("message"):
         lines += ["", "## Follow-up message from the user", "", a["message"]]
     if a.get("attachments"):
@@ -157,7 +205,7 @@ def write_handoff(work: Path, data: dict, changes: list[dict] | None, current: i
         steps.append({"step": a["index"] + 1, "role": a["role"], "agent": a["adapter"], "profile": a.get("profile"),
                       "status": a["status"], "read_only": bool((a.get("policy") or {}).get("read_only")),
                       "followup_of": a["followup_of"] + 1 if a.get("followup_of") is not None else None,
-                      "file": name, "current": a["index"] == current,
+                      "round": a.get("round", 1), "verdict": a.get("verdict"), "file": name, "current": a["index"] == current,
                       "attachments": [f"{ATTACHMENTS_DIR}/{im['file']}" for im in a.get("attachments") or []]})
     diffs = [c["diff"] for c in changes or [] if c.get("diff") and not c.get("sensitive") and not c.get("binary")]
     notes = [f"# {c['path']}: {'sensitive file, diff not shown' if c.get('sensitive') else 'binary file changed'}\n"
@@ -248,8 +296,13 @@ def review_note(role: str, previous: list[dict], read_only: bool) -> str:
 
 
 def build_prompt(role: str, objective: str, previous: list[dict], read_only: bool, changes_so_far: str | None = None,
-                 agent_notes: str = "", replies_budget: int = EARLIER_REPLIES_BUDGET, images: str = "") -> str:
+                 agent_notes: str = "", replies_budget: int = EARLIER_REPLIES_BUDGET, images: str = "",
+                 rework: dict | None = None) -> str:
+    """``rework``: set for a step of a rework round -- ``{"round", "review" (step_summary of the
+    rejecting review), "verdict", "message"}``."""
     guidance = ROLE_GUIDANCE.get(role.lower(), f"Act as the '{role}' for this task.")
+    if is_review_role(role) and "VERDICT" not in guidance:
+        guidance += " " + VERDICT_INSTRUCTION
     lines = [
         f"You are acting as the {role} on a software task inside Code Studio.",
         guidance,
@@ -264,8 +317,15 @@ def build_prompt(role: str, objective: str, previous: list[dict], read_only: boo
         lines.append(agent_notes)
     if read_only:
         lines.append("This assignment is READ-ONLY: do not create, edit or delete files.")
+    if rework:
+        if not previous:
+            lines.append(HANDOFF_NOTE)
+        lines.append(rework_note(role, rework["round"], rework["review"], rework.get("verdict"),
+                                 rework.get("message") or "", read_only,
+                                 min(rework["review"].get("limit", DEFAULT_REPLY_LIMIT), replies_budget)))
     if previous:
-        lines.append(HANDOFF_NOTE)
+        if not rework:
+            lines.append(HANDOFF_NOTE)
         note = review_note(role, previous, read_only)
         if note:
             lines.append(note)
@@ -328,6 +388,8 @@ class EngineTask:
         d = {k: v for k, v in self.data.items() if k not in ("manifest",)}
         d["event_count"] = self.seq
         d["can_follow_up"] = self.state in FOLLOWUP_STATES and bool(self.data.get("workspace_kept"))
+        d["can_rework"] = d["can_follow_up"] and bool(self.data.get("lineup")) \
+            and (self.data.get("review") or {}).get("passed") is False
         return d
 
 
@@ -438,7 +500,7 @@ class TaskManager:
                            "timeout_seconds": timeout, "max_turns": policy.get("max_turns"),
                            "allowed_commands": allowed},
                 "status": "pending", "result": None, "error": None, "stats": {},
-                "started_at": None, "finished_at": None,
+                "started_at": None, "finished_at": None, "round": 1,
             })
         if not checks["verify_commands"] and any(getattr(self.adapters[a["adapter"]], "runs_checks", False)
                                                  for a in clean_assignments):
@@ -460,6 +522,12 @@ class TaskManager:
             "workspace_policy": {"mode": "staging_copy"}, "assignments": clean_assignments,
             "requested_by": payload.get("requested_by"), "error": None, "changes_summary": None,
             "workspace_kept": False, "checks": checks, "attachments": attachments,
+            # the team as submitted: a rework round runs a fresh copy of it
+            "lineup": [{k: a[k] for k in ("assignment_id", "profile", "adapter", "role", "policy")}
+                       for a in clean_assignments],
+            "rework": {"auto_rounds": AUTO_REWORK_ROUNDS, "auto_done": 0},
+            # outcome of the latest review step: {"passed", "verdict", "step", "round"} (None: no review ran)
+            "review": None,
         }
         task = EngineTask(data, tdir)
         self.tasks[task_id] = task
@@ -505,18 +573,8 @@ class TaskManager:
                                   "be continued")
             policy = dict(src["policy"])
             if isinstance(payload.get("policy"), dict):  # the IDE re-sends the profile's current policy
-                p = payload["policy"]
-                try:
-                    allowed = [] if p.get("read_only") else clean_allowed_commands(p.get("allowed_commands"))
-                except PolicyError as exc:
-                    raise ValueError(str(exc))
-                policy = {"model": p.get("model") or None, "read_only": bool(p.get("read_only")),
-                          "timeout_seconds": min(max(int(p.get("timeout_seconds") or 900), 5), 3600),
-                          "max_turns": p.get("max_turns"), "allowed_commands": allowed}
-            if isinstance(payload.get("checks"), dict):  # the project's current settings (exclusions stay as copied)
-                fresh = self._clean_checks(payload["checks"], Path(task.data["source_root"]))
-                fresh["exclude"] = (task.data.get("checks") or {}).get("exclude", [])
-                task.data["checks"] = fresh
+                policy = self._clean_policy(payload["policy"])
+            self._refresh_checks(task, payload)
             if isinstance(payload.get("read_only"), bool):
                 policy["read_only"] = payload["read_only"]
                 if policy["read_only"]:
@@ -529,6 +587,7 @@ class TaskManager:
                 "resume_session": src["session_id"], "was_read_only": bool(src["policy"].get("read_only")),
                 "status": "pending", "result": None, "error": None, "stats": {},
                 "started_at": None, "finished_at": None, "attachments": attachments,
+                "round": max(b.get("round", 1) for b in assignments),
             }
             assignments.append(new)
             task.cancel_event = threading.Event()
@@ -538,6 +597,91 @@ class TaskManager:
                                           "images": len(attachments)})
         self.pool.submit(self._continue, task, [new])
         return task
+
+    def rework(self, task: EngineTask, payload: dict) -> EngineTask:
+        """Send the latest review's findings back through the whole team once more (a new round in
+        the kept staging copy). Only after a review that did not approve. Raises ValueError (bad input)
+        or LookupError (not possible now)."""
+        message = str(payload.get("message") or "").strip()
+        if len(message) > MAX_OBJECTIVE:
+            raise ValueError("message too long")
+        policies = payload.get("policies")
+        if policies is not None and not (isinstance(policies, list)
+                                         and all(p is None or isinstance(p, dict) for p in policies)):
+            raise ValueError("policies must be a list with one entry (or null) per lineup step")
+        with task.lock:
+            if task.state not in FOLLOWUP_STATES:
+                raise LookupError(f"task cannot be reworked (state={task.state})")
+            root = self.config.workspaces_dir / task.id
+            if not task.data.get("workspace_kept") or not (root / "work").is_dir() or not task.data.get("manifest"):
+                raise LookupError("the task's staging copy is gone (applied, rejected or expired)")
+            review = task.data.get("review")
+            if not review or review.get("passed") is not False:
+                raise LookupError("the task's latest review did not request changes")
+            lineup = task.data.get("lineup")
+            if not lineup:
+                raise LookupError("this task was started before rework rounds existed; start a new task")
+            missing = sorted({s["adapter"] for s in lineup if s["adapter"] not in self.adapters})
+            if missing:
+                raise LookupError(f"the engine no longer has these agents: {', '.join(missing)}")
+            overrides = [None] * len(lineup)
+            if policies is not None:
+                if len(policies) != len(lineup):
+                    raise ValueError(f"policies must have {len(lineup)} entries (one per lineup step)")
+                overrides = [None if p is None else {"profile": str(p.get("profile") or "")[:128] or None,
+                                                     "policy": self._clean_policy(p.get("policy") or {})}
+                             for p in policies]
+            self._refresh_checks(task, payload)
+            new = self._new_round(task, review["step"], message, overrides)
+            if new is None:
+                raise LookupError(f"a task can have at most {MAX_ASSIGNMENTS} steps; start a new task")
+            task.cancel_event = threading.Event()
+            self._set_state(task, "queued", error=None, finished_at=None)
+        self.pool.submit(self._continue, task, new)
+        return task
+
+    @staticmethod
+    def _clean_policy(p: dict) -> dict:
+        """A profile's current policy, re-sent by the IDE for a follow-up or rework round."""
+        try:
+            allowed = [] if p.get("read_only") else clean_allowed_commands(p.get("allowed_commands"))
+        except PolicyError as exc:
+            raise ValueError(str(exc))
+        return {"model": p.get("model") or None, "read_only": bool(p.get("read_only")),
+                "timeout_seconds": min(max(int(p.get("timeout_seconds") or 900), 5), 3600),
+                "max_turns": p.get("max_turns"), "allowed_commands": allowed}
+
+    def _refresh_checks(self, task: EngineTask, payload: dict):
+        if isinstance(payload.get("checks"), dict):  # the project's current settings (exclusions stay as copied)
+            fresh = self._clean_checks(payload["checks"], Path(task.data["source_root"]))
+            fresh["exclude"] = (task.data.get("checks") or {}).get("exclude", [])
+            task.data["checks"] = fresh
+
+    def _new_round(self, task: EngineTask, review_step: int, message: str = "",
+                   overrides: list[dict | None] | None = None, auto: bool = False) -> list[dict] | None:
+        """Append a fresh copy of the lineup that reworks ``review_step``'s findings (None: step cap reached)."""
+        lineup = task.data.get("lineup") or []
+        assignments = task.data["assignments"]
+        if not lineup or len(assignments) + len(lineup) > MAX_ASSIGNMENTS:
+            return None
+        rnd = max(a.get("round", 1) for a in assignments) + 1
+        new = []
+        for i, tpl in enumerate(lineup):
+            o = (overrides or [None] * len(lineup))[i] or {}
+            new.append({
+                "index": len(assignments), "assignment_id": None, "profile": o.get("profile") or tpl["profile"],
+                "adapter": tpl["adapter"], "role": tpl["role"], "policy": dict(o.get("policy") or tpl["policy"]),
+                "status": "pending", "result": None, "error": None, "stats": {},
+                "started_at": None, "finished_at": None, "round": rnd, "rework_of": review_step,
+                "rework_message": message or None,
+            })
+            assignments.append(new[-1])
+        if auto:
+            task.data.setdefault("rework", {"auto_rounds": AUTO_REWORK_ROUNDS, "auto_done": 0})["auto_done"] += 1
+        self._save(task)
+        self.emit(task, "task.rework", {"round": rnd, "review_step": review_step, "auto": auto,
+                                        "steps": [a["index"] for a in new], "message": message[:500]})
+        return new
 
     def prune_workspaces(self):
         """Drop kept staging copies of finished tasks idle longer than the retention period."""
@@ -642,7 +786,7 @@ class TaskManager:
                                       "bytes": ws["bytes"], "excluded_by_project": ws.get("excluded", 0)}
             task.data["workspace_kept"] = True  # kept after the run so the task can be followed up
             self.emit(task, "workspace.ready", task.data["workspace"])
-            self._execute(task, task.data["assignments"], ws)
+            self._execute(task, task.data["assignments"], ws, auto_rework=True)
         except WorkspaceError as exc:
             self._set_state(task, "failed", finished_at=time.time(), error=str(exc))
         except Exception as exc:  # pragma: no cover - defensive
@@ -659,28 +803,29 @@ class TaskManager:
             log.exception("task %s follow-up crashed", task.id)
             self._set_state(task, "failed", finished_at=time.time(), error=f"Engine error: {exc}")
 
-    def _execute(self, task: EngineTask, run: list[dict], ws: dict):
-        """Run ``run`` (assignments of this task) in order, then compute the change set."""
+    def _execute(self, task: EngineTask, run: list[dict], ws: dict, auto_rework: bool = False):
+        """Run ``run`` (assignments of this task) in order, then compute the change set.
+
+        Review gate: when the last review step of the run does not approve, ``auto_rework`` appends
+        a fresh copy of the lineup (up to ``rework.auto_rounds`` times) that gets the findings and
+        runs straight away; after that the task finishes with ``review.passed`` false and the user
+        can start another round (``rework()``)."""
         self._set_state(task, "running")
         work = Path(ws["work"])
-        previous = []
-        failed = False
-        for a in run:
-            if task.cancel_event.is_set():
-                a["status"] = "cancelled"
-                continue
-            # nothing has run yet in a fresh task, so there is nothing to diff
-            ran = any(b["status"] not in ("pending", "skipped") for b in task.data["assignments"] if b is not a)
-            changes = compute_changes(Path(ws["base"]), work, ws["manifest"]) if ran else []
-            self._handoff(task, work, changes, current=a["index"])
-            prompt = self._prompt_for(task, a, previous, ws, work, changes=changes)
-            status = self._run_assignment(task, a, work, prompt)
-            previous.append(step_summary(a, status))
-            self._save(task)
-            if status != "succeeded":
-                failed = True
+        while True:
+            failed = self._run_steps(task, run, ws, work)
+            if failed or task.cancel_event.is_set():
                 break
-        for a in run:
+            review = self._gate(task, run)
+            rework = task.data.get("rework") or {}
+            if review is None or review["passed"] or not auto_rework \
+                    or rework.get("auto_done", 0) >= rework.get("auto_rounds", 0):
+                break
+            new = self._new_round(task, review["step"], auto=True)
+            if new is None:
+                break
+            run = new
+        for a in task.data["assignments"]:
             if a["status"] == "pending":
                 a["status"] = "skipped"
         changes = compute_changes(Path(ws["base"]), work, ws["manifest"])
@@ -696,7 +841,41 @@ class TaskManager:
             self._set_state(task, "failed", finished_at=time.time(),
                             error=f"{failed_a['role']} ({failed_a['adapter']}): {failed_a.get('error')}")
         else:
-            self._set_state(task, "awaiting_review" if changes else "completed", finished_at=time.time())
+            self._set_state(task, "awaiting_review" if changes else "completed", finished_at=time.time(),
+                            review=task.data.get("review"))
+
+    def _run_steps(self, task: EngineTask, run: list[dict], ws: dict, work: Path) -> bool:
+        """Run one batch of steps in order; True when one of them failed (later ones then stay pending)."""
+        previous = []
+        for a in run:
+            if task.cancel_event.is_set():
+                a["status"] = "cancelled"
+                continue
+            # nothing has run yet in a fresh task, so there is nothing to diff
+            ran = any(b["status"] not in ("pending", "skipped") for b in task.data["assignments"] if b is not a)
+            changes = compute_changes(Path(ws["base"]), work, ws["manifest"]) if ran else []
+            self._handoff(task, work, changes, current=a["index"])
+            prompt = self._prompt_for(task, a, previous, ws, work, changes=changes)
+            status = self._run_assignment(task, a, work, prompt)
+            previous.append(step_summary(a, status))
+            self._save(task)
+            if status != "succeeded":
+                return True
+        return False
+
+    def _gate(self, task: EngineTask, run: list[dict]) -> dict | None:
+        """Record the outcome of the last review step in ``run`` as the task's review result
+        (None: no review step ran, and the earlier result stands)."""
+        reviews = [a for a in run if a.get("verdict") and a["status"] == "succeeded"]
+        if not reviews:
+            return None
+        last = reviews[-1]
+        review = {"passed": last["verdict"] == "approve", "verdict": last["verdict"], "step": last["index"],
+                  "role": last["role"], "round": last.get("round", 1)}
+        task.data["review"] = review
+        self._save(task)
+        self.emit(task, "review.outcome", review)
+        return review
 
     def _handoff(self, task: EngineTask, work: Path, changes: list[dict], current: int | None = None):
         """Write the handoff folder; a failure is reported but never stops the task."""
@@ -718,7 +897,12 @@ class TaskManager:
                        if b["status"] not in ("pending", "skipped")]
         else:
             earlier = previous
-        if not earlier:
+        rework = None
+        if a.get("rework_of") is not None and not a.get("resume_session"):
+            src = task.data["assignments"][a["rework_of"]]
+            rework = {"round": a.get("round", 2), "review": step_summary(src, src["status"]),
+                      "verdict": src.get("verdict"), "message": a.get("rework_message")}
+        if not earlier and rework is None:
             changes = None
         elif changes is None:
             changes = compute_changes(Path(ws["base"]), work, ws["manifest"])
@@ -729,7 +913,7 @@ class TaskManager:
                 return build_followup_prompt(a["message"], a["policy"]["read_only"], a.get("was_read_only", False),
                                              earlier, so_far, notes, replies_budget, images)
             return build_prompt(a["role"], task.data["objective"], earlier, a["policy"]["read_only"], so_far, notes,
-                                replies_budget, images)
+                                replies_budget, images, rework=rework)
 
         replies_budget, diff_budget = EARLIER_REPLIES_BUDGET, MAX_PROMPT_DIFF
         prompt = build(replies_budget, diff_budget)
@@ -758,7 +942,8 @@ class TaskManager:
         a["status"] = "running"
         a["started_at"] = time.time()
         self.emit(task, "assignment.started", {"index": a["index"], "role": a["role"], "adapter": a["adapter"],
-                                               "profile": a["profile"], "followup_of": a.get("followup_of")})
+                                               "profile": a["profile"], "followup_of": a.get("followup_of"),
+                                               "round": a.get("round", 1)})
         slot = self.adapter_slots[a["adapter"]]
         while not slot.acquire(timeout=1):
             if task.cancel_event.is_set():
@@ -815,9 +1000,12 @@ class TaskManager:
             a["exit_code"] = result.get("exit_code")
             a["stats"] = result.get("stats") or {}
             a["finished_at"] = time.time()
+            if a["status"] == "succeeded" and is_review_role(a["role"]) \
+                    and not getattr(adapter, "runs_checks", False):  # only reviewers gate, not the Verify step
+                a["verdict"] = parse_verdict(a["result"])
             self.emit(task, "assignment.finished", {"index": a["index"], "status": a["status"],
                                                     "exit_code": a.get("exit_code"), "error": a["error"],
-                                                    "reply_chars": len(a["result"])})
+                                                    "reply_chars": len(a["result"]), "verdict": a.get("verdict")})
             return a["status"]
         finally:
             slot.release()
